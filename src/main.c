@@ -1603,8 +1603,8 @@ void button_changed(uint8_t keys, uint8_t pressed)
 
     (void)keys; /* 按下由中断队列给出，keys 仅保留给以后电平相关的逻辑 */
 
-    /* 排查连按丢事件用：每次回调打一行，设成 0 可关闭（会占一点 FLASH）。 */
-#define KEY_EVT_TRACE  1
+    /* 排查连按丢事件用：每次回调打一行，设成 1 可打开（会占一点 FLASH）。 */
+#define KEY_EVT_TRACE  0
 #if KEY_EVT_TRACE
     if(pressed)
     {
