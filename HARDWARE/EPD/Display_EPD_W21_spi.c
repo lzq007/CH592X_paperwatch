@@ -1,5 +1,9 @@
 #include "Display_EPD_W21_spi.h"
 
+/* 刷屏是阻塞流程，TMOS 轮询停摆；每写一个数据字节顺带采样一次按键，
+ * 保证刷屏期间的按下/松开边沿不会丢。 */
+extern void HAL_KeyScanHook(void);
+
 //E-paper GPIO initialization
 void EPD_GPIO_Init(void)
 {
@@ -40,6 +44,7 @@ void EPD_W21_WriteCMD(unsigned char command)
 //SPI write data
 void EPD_W21_WriteDATA(unsigned char datas)
 {
+    HAL_KeyScanHook();
     EPD_W21_CS_0;
     EPD_W21_DC_1;  // D/C#   0:command  1:data
     SPI_Write(datas);

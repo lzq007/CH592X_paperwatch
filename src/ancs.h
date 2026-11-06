@@ -91,6 +91,7 @@ typedef struct
 #define PAIRING_SUCCESS_RESTORE_EVT    0x0100
 #define PAIRING_TRIGGER_EVT            0x0200
 #define BT_ICON_REFRESH_EVT            0x0400
+#define ADV_RESTORE_EVT                0x0800
 
 // Handle and 16-bit Bluetooth UUID pair indexes
 #define ATT_BT_PAIR_HANDLE_IDX( i )        ( (i) * (2 + ATT_BT_UUID_SIZE) )

@@ -226,9 +226,16 @@ tmosEvents HAL_ProcessEvent(tmosTaskID task_id, tmosEvents events)
     {
 #if(defined HAL_KEY) && (HAL_KEY == TRUE)
         /* 由 GPIO 中断投递：按键刚按下，立即分发一次 */
+        events ^= HAL_KEY_IRQ_EVENT;
         HAL_KeyDispatch();
-#endif
+        if(HAL_KeyIrqPending())
+        {
+            events |= HAL_KEY_IRQ_EVENT;
+        }
+        return events;
+#else
         return events ^ HAL_KEY_IRQ_EVENT;
+#endif
     }
     if(events & HAL_REG_INIT_EVENT)
     {

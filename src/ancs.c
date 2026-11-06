@@ -17,6 +17,9 @@
 #include "EPD_Display.h"
 #include "RX8010SJ.h"
 
+/* 由 main.c 提供：当前界面是否应当允许手机连接（断开后据此恢复广播） */
+extern uint8_t App_BleAdvertisingWanted(void);
+
 /*********************************************************************
  * MACROS
  */
@@ -54,6 +57,11 @@
 #define DEFAULT_UPDATE_CONN_TIMEOUT         600
 
 // Default parameter update delay in 0.625ms
+// 必须尽早请求：iOS 给出的初始连接参数监督超时只有 720ms（日志
+// "Conn: 1 - params: 24 0 72"），而配对码页、时钟页的局刷都要 0.8-1 秒。
+// 把更新推迟到刷屏之后，链路会先在刷屏期间以 Reason:8（监督超时）断开，
+// 根本轮不到参数更新生效。0x28（Instant Passed）只是这一次更新失败，
+// 链路仍然在，优先级远低于断链。
 #define DEFAULT_PARAM_UPDATE_DELAY          160
 
 // Delay the initial security request slightly so the link is fully settled
@@ -61,7 +69,8 @@
 #define DEFAULT_SECURITY_REQ_DELAY_MS       300
 
 // Default phy update delay in 0.625ms
-#define DEFAULT_PHY_UPDATE_DELAY            2400
+// 同样避开连接初期的整屏刷新，0x28（Instant Passed）就是这里错过的。
+#define DEFAULT_PHY_UPDATE_DELAY            6400
 
 // ANCS Service: 7905F431-B5CE-4E99-A40F-4B1E122D00D0
 #define ANCS_SVC_UUID 0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4, 0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79
@@ -531,13 +540,28 @@ uint16_t ANCS_ProcessEvent(uint8_t task_id, uint16_t events)
     }
 #endif
 
+    if(events & ADV_RESTORE_EVT)
+    {
+        /* 断开事件里直接设置广播可能被 GAPRole 的状态切换吞掉，
+         * 稍后补一次：此时链路已彻底释放，参数才会真正生效。 */
+        if(!ancs_ble_connected && App_BleAdvertisingWanted())
+        {
+            Ancs_SetAdvertising(1);
+        }
+        return (events ^ ADV_RESTORE_EVT);
+    }
+
     if(events & PAIRING_SUCCESS_DISPLAY_EVT)
     {
         if(pending_pairing_success_valid)
         {
             pending_pairing_success_valid = 0;
             EPD_Show_BluetoothConnected();
-            EPD_SetOverlayLock(0);
+            /* 同步等待页还没结束时不要把屏幕交还给时钟页 */
+            if(!TimeSync_IsWindowOpen())
+            {
+                EPD_SetOverlayLock(0);
+            }
             tmos_start_task(ancs_taskid, PAIRING_SUCCESS_RESTORE_EVT,
                             MS1_TO_SYSTEM_TIME(800));
         }
@@ -798,9 +822,22 @@ static void AncsStateNotificationCB(gapRole_States_t newState, gapRoleEvent_t *p
                 Peripheral_LinkTerminated(pEvent);
                 pending_passcode_valid = 0;
                 tmos_stop_task(ancs_taskid, PASSCODE_DISPLAY_EVT);
-                EPD_SetOverlayLock(0);
                 ancs_ble_connected = 0;
                 EPD_UpdateClockBluetoothIcon(0);
+                /* 仍在蓝牙同步等待页时保持覆盖层：一旦解锁，下一次时钟 tick
+                 * 会把等待页刷成时钟主页，看起来像"连接失败直接跳回主页"。 */
+                if(!TimeSync_IsWindowOpen())
+                {
+                    EPD_SetOverlayLock(0);
+                }
+                /* 时钟页（含同步等待页）必须恢复广播：同步成功或被断开后
+                 * 若不再广播，设备就再也搜不到、无法重连。 */
+                if(App_BleAdvertisingWanted())
+                {
+                    Ancs_SetAdvertising(1);
+                    tmos_start_task(ancs_taskid, ADV_RESTORE_EVT,
+                                    MS1_TO_SYSTEM_TIME(100));
+                }
                 PRINT("Disconnected.. Reason:%x\n", pEvent->linkTerminate.reason);
                 PRINT("Advertising..\n");
             }
@@ -835,9 +872,19 @@ static void AncsStateNotificationCB(gapRole_States_t newState, gapRoleEvent_t *p
                 Peripheral_LinkTerminated(pEvent);
                 pending_passcode_valid = 0;
                 tmos_stop_task(ancs_taskid, PASSCODE_DISPLAY_EVT);
-                EPD_SetOverlayLock(0);
                 ancs_ble_connected = 0;
                 EPD_UpdateClockBluetoothIcon(0);
+                /* 同 GAPROLE_ADVERTISING 分支：同步等待页保持屏幕，时钟页恢复广播 */
+                if(!TimeSync_IsWindowOpen())
+                {
+                    EPD_SetOverlayLock(0);
+                }
+                if(App_BleAdvertisingWanted())
+                {
+                    Ancs_SetAdvertising(1);
+                    tmos_start_task(ancs_taskid, ADV_RESTORE_EVT,
+                                    MS1_TO_SYSTEM_TIME(100));
+                }
                 PRINT("Disconnected.. Reason:%x\n", pEvent->linkTerminate.reason);
             }
             else if(pEvent->gap.opcode == GAP_LINK_ESTABLISHED_EVENT)
@@ -903,7 +950,11 @@ static void AncsPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
             tmos_stop_task(ancs_taskid, PAIRING_TRIGGER_EVT);
             pending_pairing_success_valid = 0;
             ancs_pairing_success_refresh_pending = 0;
-            EPD_SetOverlayLock(0);
+            /* 同步等待页仍占屏时不解锁，避免配对失败后立刻跳回时钟主页 */
+            if(!TimeSync_IsWindowOpen())
+            {
+                EPD_SetOverlayLock(0);
+            }
             PRINT("Pairing fail, status:%02X\n", status);
         }
     }
@@ -911,7 +962,10 @@ static void AncsPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
     {
         if(status == SUCCESS)
         {
-            EPD_SetOverlayLock(0);
+            if(!TimeSync_IsWindowOpen())
+            {
+                EPD_SetOverlayLock(0);
+            }
             PRINT("Bonding success\n");
             tmos_set_event(ancs_taskid, START_DISCOVER_EVT);
         }
@@ -920,7 +974,10 @@ static void AncsPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
     {
         if(status == SUCCESS)
         {
-            EPD_SetOverlayLock(0);
+            if(!TimeSync_IsWindowOpen())
+            {
+                EPD_SetOverlayLock(0);
+            }
             PRINT("Bond save success\n");
 
             tmos_set_event(ancs_taskid, START_DISCOVER_EVT);

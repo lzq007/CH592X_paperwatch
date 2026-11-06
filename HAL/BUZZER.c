@@ -39,8 +39,71 @@ static volatile uint8_t buzzerActive;
 /* 用户开关：关闭后所有提示音静音（设置页「蜂鸣器」项控制） */
 static volatile uint8_t buzzerEnabled = 1;
 
+/* 按键提示音：由 GPIO 中断直接启动 PWM，PWM 周期中断数到 30ms 后自动关断。
+ * 这样按下瞬间就能响，不必等 TMOS 任务调度；阻塞刷屏也不会把它拉长。 */
+#define BUZZER_KEY_CYCLES   83     /* 83 * 362us ≈ 30ms */
+static volatile uint8_t buzzerKeyActive;
+static volatile uint8_t buzzerKeyCycles;
+static volatile uint8_t buzzerReady;
+
 /* 蜂鸣器 TMOS 事件处理 */
 static tmosEvents BUZZER_ProcessEvent(tmosTaskID task_id, tmosEvents events);
+static void BUZZER_StopAll(void);
+
+/*******************************************************************************
+ * @fn      PWMX_IRQHandler
+ *
+ * @brief   PWM 周期中断：只用于给按键提示音计时，数到 30ms 后关断 PWM。
+ *          即使主循环正在阻塞刷屏，这个中断也能按时把声音停掉。
+ *******************************************************************************/
+__INTERRUPT
+void PWMX_IRQHandler(void)
+{
+    if(R8_PWM_INT_CTRL & RB_PWM_IF_CYC)
+    {
+        R8_PWM_INT_CTRL |= RB_PWM_IF_CYC; /* 写 1 清标志 */
+
+        if(buzzerKeyActive)
+        {
+            if(buzzerKeyCycles > 0)
+            {
+                buzzerKeyCycles--;
+            }
+            if(buzzerKeyCycles == 0)
+            {
+                PWM_INTCfg(DISABLE, RB_PWM_IE_CYC);
+                PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, DISABLE);
+                buzzerKeyActive = 0;
+            }
+        }
+    }
+}
+
+/*******************************************************************************
+ * @fn      BUZZER_KeyBeepIrq
+ *
+ * @brief   在 GPIO 按键中断里立即启动按键提示音（非阻塞）。
+ *          PWM 周期中断负责在约 30ms 后关断，不占用任务上下文。
+ *******************************************************************************/
+void BUZZER_KeyBeepIrq(void)
+{
+    if(!buzzerReady || !buzzerEnabled)
+    {
+        return;
+    }
+
+    /* 打断正在进行的通知音，但不在这里调用 TMOS 接口（中断上下文） */
+    buzzerBeepLeft = 0;
+    buzzerStage = 0;
+    buzzerActive = 0;
+
+    buzzerKeyCycles = BUZZER_KEY_CYCLES;
+    buzzerKeyActive = 1;
+
+    R8_PWM_INT_CTRL |= RB_PWM_IF_CYC; /* 清掉可能残留的周期标志 */
+    PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, ENABLE);
+    PWM_INTCfg(ENABLE, RB_PWM_IE_CYC);
+}
 
 /*******************************************************************************
  * @fn      BUZZER_ProcessEvent
@@ -60,6 +123,12 @@ static tmosEvents BUZZER_ProcessEvent(tmosTaskID task_id, tmosEvents events)
 {
     if(events & BUZZER_BEEP_EVENT)
     {
+        /* 按键中断音已经把状态清零，之前挂起的通知音事件到此为止 */
+        if(!buzzerActive)
+        {
+            return (events ^ BUZZER_BEEP_EVENT);
+        }
+
         if(buzzerStage == 0)
         {
             /* 鸣响阶段：打开 PWM 发声 */
@@ -116,6 +185,8 @@ void BUZZER_Init(void)
     buzzerBeepLeft = 0;
     buzzerStage = 0;
     buzzerActive = 0;
+    buzzerKeyActive = 0;
+    buzzerKeyCycles = 0;
 
     /* 配置 PWM7 输出：频率 ~2.7kHz
      * 系统时钟 60MHz，PWM 基准时钟 = d * Tsys = 85 * (1/60MHz)
@@ -129,6 +200,12 @@ void BUZZER_Init(void)
 
     /* 默认静音 */
     PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, DISABLE);
+
+    /* 按键提示音计时用的 PWM 周期中断（默认关闭，按键时临时打开） */
+    PWM_INTCfg(DISABLE, RB_PWM_IE_CYC);
+    R8_PWM_INT_CTRL |= RB_PWM_IF_CYC;
+    PFIC_EnableIRQ(PWMX_IRQn);
+    buzzerReady = 1;
 }
 
 /*******************************************************************************
@@ -150,6 +227,7 @@ void BUZZER_On(uint16_t ms)
     PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, ENABLE);
     if(ms)
     {
+        buzzerActive = 1;
         tmos_start_task(buzzerTaskID, BUZZER_BEEP_EVENT, MS1_TO_SYSTEM_TIME(ms));
     }
 }
@@ -180,6 +258,19 @@ void BUZZER_Off(void)
  *******************************************************************************/
 void BUZZER_Stop(void)
 {
+    /* 按键提示音由 PWM 周期中断自己停，不让刷屏开头的 Stop 把它截断 */
+    if(buzzerKeyActive)
+    {
+        return;
+    }
+    BUZZER_StopAll();
+}
+
+static void BUZZER_StopAll(void)
+{
+    buzzerKeyActive = 0;
+    PWM_INTCfg(DISABLE, RB_PWM_IE_CYC);
+    R8_PWM_INT_CTRL |= RB_PWM_IF_CYC;
     PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, DISABLE);
     buzzerBeepLeft = 0;
     buzzerStage = 0;
@@ -204,7 +295,7 @@ void BUZZER_NotifyBeep(void)
     }
 
     /* 两声：鸣-停-鸣-停 */
-    BUZZER_Stop();
+    BUZZER_StopAll();
     buzzerBeepLeft = BUZZER_TIMES;
     buzzerStage = 0;
     buzzerActive = 1;
@@ -221,7 +312,7 @@ void BUZZER_SetEnabled(uint8_t enabled)
     buzzerEnabled = enabled ? 1 : 0;
     if(!buzzerEnabled)
     {
-        BUZZER_Stop();
+        BUZZER_StopAll();
     }
 }
 
@@ -245,15 +336,8 @@ uint8_t BUZZER_IsEnabled(void)
  *******************************************************************************/
 void BUZZER_KeyBeep(void)
 {
-    if(!buzzerEnabled)
-    {
-        return;
-    }
-
-    BUZZER_Stop();
-    PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, ENABLE);
-    DelayMs(BUZZER_KEY_MS);
-    PWMX_ACTOUT(BUZZER_PWM_CH, 128, High_Level, DISABLE);
+    /* 实际发声由 GPIO 中断里的 BUZZER_KeyBeepIrq() 立即启动，
+     * 这里保留空实现，避免任务上下文再触发一次或阻塞 30ms。 */
 }
 
 /******************************** endfile @ BUZZER ******************************/

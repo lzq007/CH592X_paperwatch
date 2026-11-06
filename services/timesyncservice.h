@@ -32,6 +32,7 @@ typedef struct
 
 void TimeSync_Init(tmosTaskID task_id);
 void TimeSync_SetWindowOpen(uint8_t open);
+uint8_t TimeSync_IsWindowOpen(void);
 uint8_t TimeSync_PopRequest(time_sync_request_t *req);
 bStatus_t TimeSync_AddService(void);
 

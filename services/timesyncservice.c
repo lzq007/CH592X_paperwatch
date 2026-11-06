@@ -155,6 +155,11 @@ void TimeSync_SetWindowOpen(uint8_t open)
     timeSyncStateValue = value;
 }
 
+uint8_t TimeSync_IsWindowOpen(void)
+{
+    return timeSyncWindowOpen;
+}
+
 uint8_t TimeSync_PopRequest(time_sync_request_t *req)
 {
     if(!req || !timeSyncPendingValid)

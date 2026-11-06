@@ -21,23 +21,28 @@ extern "C" {
 /**************************************************************************************************
  *                                              MACROS
  **************************************************************************************************/
-#define HAL_KEY_POLLING_VALUE    30
+/* 按键轮询周期（ms）：除了识别松手，还作为中断采样的兜底，
+ * 周期缩到 10ms 以便快速连按时基准能及时跟上。 */
+#define HAL_KEY_POLLING_VALUE    10
 
-/* Switches (keys) */
-#define HAL_KEY_SW_1             0x01  // key1
-#define HAL_KEY_SW_2             0x02  // key2
-#define HAL_KEY_SW_3             0x04  // key3
+/* Switches (keys)：SW_1=上，SW_2=下，SW_3=确定/返回 */
+#define HAL_KEY_SW_1             0x01  // key1: 上
+#define HAL_KEY_SW_2             0x02  // key2: 下
+#define HAL_KEY_SW_3             0x04  // key3: 确定/返回
 #define HAL_KEY_SW_4             0x08  // key4
 
-/* �������� */
+/* 按键引脚定义 */
+#define KEY1_PIN_NUM             6
+#define KEY2_PIN_NUM             12
+#define KEY3_PIN_NUM             13
 
 /* 1 - KEY */
-#define KEY1_BV                  BV(22)  /* PB22 */
-#define KEY2_BV                  BV(13)  /* PB13 */
-#define KEY3_BV                  BV(12)  /* PB12 */
+#define KEY1_BV                  BV(KEY1_PIN_NUM)  /* PB6  - 上 */
+#define KEY2_BV                  BV(KEY2_PIN_NUM)  /* PB12 - 下 */
+#define KEY3_BV                  BV(KEY3_PIN_NUM)  /* PB13 - 确定/返回 */
 #define KEY4_BV                  ()
 
-#define KEY1_PU                  (R32_PB_PU &= ~KEY1_BV)  /* 浮空输入：关闭内部上拉（外置上拉电阻） */
+#define KEY1_PU                  (R32_PB_PU &= ~KEY1_BV)  /* 浮空输入：关闭内部上拉（电平由外部按键电路决定） */
 #define KEY2_PU                  (R32_PB_PU &= ~KEY2_BV)
 #define KEY3_PU                  (R32_PB_PU &= ~KEY3_BV)
 #define KEY4_PU                  ()
@@ -60,7 +65,9 @@ extern "C" {
 /**************************************************************************************************
  * TYPEDEFS
  **************************************************************************************************/
-typedef void (*halKeyCBack_t)(uint8_t keys);
+/* keys: 当前电平快照（松开时为 0）；pressed: 本次真正新按下的键。
+ * 按下事件来自 GPIO 中断里的小队列，刷屏阻塞期间也不会丢。 */
+typedef void (*halKeyCBack_t)(uint8_t keys, uint8_t pressed);
 
 typedef struct
 {
@@ -94,6 +101,11 @@ void HAL_KeyDispatch(void);
  * @brief   查询是否有中断待处理
  */
 uint8_t HAL_KeyIrqPending(void);
+
+/**
+ * @brief   在阻塞流程（如墨水屏刷屏）里穿插的按键采样，避免刷屏期间漏采
+ */
+void HAL_KeyScanHook(void);
 
 /**
  * @brief   Configure the Key serivce

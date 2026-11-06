@@ -240,6 +240,14 @@ static void clock_render(const RX8010SJ_Time *now)
     clock_error_shown = 0;
 }
 
+/* 当前界面是否应当允许手机连接（断开后据此恢复广播）。
+ * 时钟页（含时间同步等待页、通知详情覆盖层）要能随时重连；
+ * 开机选择页、设时页、设置页保持静默，避免设备随处可被搜到。 */
+uint8_t App_BleAdvertisingWanted(void)
+{
+    return (uint8_t)(app_screen == APP_SCREEN_CLOCK);
+}
+
 /* 时间同步等待/状态页是否正占据屏幕（此时不显示时钟界面）。
  * 用于屏蔽通知提醒音：等待广播时间同步期间蜂鸣器不应鸣响。 */
 static uint8_t time_sync_ui_active(void)
@@ -277,6 +285,16 @@ static void time_sync_show_clock(void)
     clock_refresh_blocked = 0;
     clock_force_refresh = 1;
 
+    /* 提示音仍在响时不要整屏刷新：蜂鸣器电流和 EPD 升压同时上升会把电池
+     * 电压拉低，实测会导致同步成功后设备复位（日志表现为直接重打固件版本、
+     * 蓝牙断开）。这里只解锁并置重绘请求，下一个 tick 会补刷。 */
+    if(BUZZER_IsBeeping())
+    {
+        PRINT("[sync] render deferred (buzzer)\n");
+        return;
+    }
+
+    PRINT("[sync] render clock\n");
     if(RX8010SJ_ReadTime(&now))
     {
         clock_render(&now);
@@ -285,6 +303,7 @@ static void time_sync_show_clock(void)
     {
         clock_render(&clock_time_last);
     }
+    PRINT("[sync] render done\n");
 }
 
 static void time_sync_schedule_restore(uint8_t waiting)
@@ -332,8 +351,9 @@ typedef enum
 #define UI_SETTLE_MS               90
 #define KEY3_LONG_PRESS_MS         1200 /* 键3 长按多久返回时间设定选择页 */
 /* 按键去抖：只用于滤掉同一次机械抖动产生的重复触发。
- * 值不能大——设时页要"键3 进入编辑、再键3 退出"，两次必须都能识别。 */
-#define KEY_DEBOUNCE_MS            60
+ * 中断层已按 20ms 过滤边沿，这一层的窗口必须更小，否则连续快按时
+ * 第二个、第三个事件会被它吞掉（设时页要“键3 进入编辑、再键3 退出”）。 */
+#define KEY_DEBOUNCE_MS            20
 
 /* 进入手动设时页时的初始时间 */
 #define TIME_SET_DEFAULT_YEAR      2026
@@ -345,11 +365,10 @@ typedef enum
 static volatile uint8_t ui_pending = UI_PENDING_NONE;
 /* 下一次允许刷新的最早时刻（节流用） */
 static volatile uint32_t ui_settle_time = 0;
-/* 按键跟踪：上一轮采样到的按键位、下一次连发时刻、键3 长按起点 */
-static uint8_t key_last_keys;
-static uint32_t key_repeat_time;
+/* 按键跟踪：键3 长按起点、设时页连发下一次触发时刻 */
 static uint32_t key3_long_start;
 static uint8_t key3_long_fired;
+static uint32_t key_repeat_time;
 
 /* 记录一次待刷新（节流窗口由 UI_APPLY_EVT 内的 ui_settle_time 控制） */
 static void ui_mark_pending(uint8_t pending)
@@ -373,7 +392,7 @@ static void time_set_step(uint8_t pending, int8_t delta)
 {
     uint32_t now_ms = get_current_time();
 
-    if(time_set_editing && time_set_field < EPD_TS_BACK)
+    if(time_set_editing && time_set_field <= EPD_TS_MINUTE)
     {
         time_set_adjust(delta);
     }
@@ -575,7 +594,7 @@ static void time_set_adjust(int8_t delta)
     RX8010SJ_Time *t = &time_set_value;
 
     /* 只有编辑态且选中项是时间字段时才改数值 */
-    if(!time_set_editing || time_set_field >= EPD_TS_BACK)
+    if(!time_set_editing || time_set_field > EPD_TS_MINUTE)
     {
         return;
     }
@@ -1073,8 +1092,10 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
             time_sync_restore_to_waiting = 0;
             TimeSync_SetWindowOpen(0);
             time_sync_session_active = 0;
+            PRINT("[sync] restore -> clock\n");
             BUZZER_NotifyBeep();
             time_sync_show_clock();
+            PRINT("[sync] restore done\n");
         }
 
         return events ^ TIME_SYNC_RESTORE_EVT;
@@ -1099,9 +1120,8 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
 
         if (keys == 0)
         {
-            /* HAL_KeyPoll 只在按下时回调，松开不会通知，这里清零上一轮按键状态，
-             * 否则再次按下同一个键会被误判为"一直按住"而不响应。 */
-            key_last_keys = 0;
+            /* 按键已全部松开：清理长按状态。按下的识别由 GPIO 中断队列
+             * 完成，不再依赖这里的电平判断。 */
             key3_long_start = 0;
             key3_long_fired = 0;
 
@@ -1146,19 +1166,21 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
         /* 设时页长按连发：
          *   编辑态 -> 连续加减数值
          *   导航态 -> 连续切换选中项
-         * 每一步都立刻刷屏，让中间过程可见。刷屏是阻塞的，所以实际连发速度
-         * 由刷新耗时决定（比 TIME_SET_REPEAT_PERIOD_MS 慢时以刷新为准）。 */
+         * 每一步都会刷屏，让中间过程可见。刷屏是阻塞的，实际连发速度
+         * 由刷新耗时决定（比 TIME_SET_REPEAT_PERIOD_MS 慢时以刷新为准）。
+         * 连发期间按键采样靠 GPIO 中断 + 刷屏里穿插的 HAL_KeyScanHook，
+         * 不依赖 TMOS 轮询，所以阻塞刷屏不会把松手漏掉。 */
         if (app_screen == APP_SCREEN_TIME_SET &&
             (keys & (HAL_KEY_SW_1 | HAL_KEY_SW_2)) &&
             (int32_t)(now_ms - key_repeat_time) >= 0)
         {
-            int8_t delta = (keys & (HAL_KEY_SW_1)) ? -1 : 1;
+            int8_t delta = (keys & HAL_KEY_SW_1) ? -1 : 1;
 
             time_set_step(UI_PENDING_TIME_SET, delta);
             key_repeat_time = get_current_time() + TIME_SET_REPEAT_PERIOD_MS;
         }
 
-        /* 仍有键按住：等松开再刷新，保证按键采样不被阻塞刷屏打断 */
+        /* 仍有键按住：只刷新挂起项，等松开后再统一处理 */
         tmos_start_task(appTaskID, UI_APPLY_EVT, MS1_TO_SYSTEM_TIME(50));
         return events ^ UI_APPLY_EVT;
     }
@@ -1550,36 +1572,47 @@ struct key_state {
 };
 
 /**
+ * 按键映射（全局）：上 = PB6 (key1)，下 = PB12 (key2)，确定/返回 = PB13 (key3)
+ *
  * 开机选择页：
  *      key1: 高亮「手动设定时间」。
  *      key2: 高亮「蓝牙时间同步」。
  *      key3: 进入当前高亮项。
  *
  * 手动设时页（两级操作）：
- *      导航态（未进入某项）：key1/key2 移动高亮项（年→月→日→时→分→返回→保存），
+ *      导航态（未进入某项）：key1/key2 移动高亮项（年→月→日→时→分→保存→返回），
  *                            key3 进入编辑，或在「返回/保存」上直接执行。
  *      编辑态：key1 减、key2 加（按住连发），key3 退出编辑（横杠消失）。
  *
  * 时钟页：
- * key1(PB22):
+ * key1(PB6) 上键:
  *      single: request attributes for a notification.
  *      double: request attributes for a given app.
  *
- * key2(PB13):
+ * key2(PB12) 下键:
  *      single: toggle notification detail / clock page.
  *
- * key3(PB12):
- *      single: dump the attributes of the latest notification.
+ * key3(PB13) 确定/返回键:
+ *      single: enter the settings page; otherwise dump the attributes of the
+ *              latest notification.
  */
-void button_changed(uint8_t keys)
+void button_changed(uint8_t keys, uint8_t pressed)
 {
     int err;
     static struct key_state k_s = {0};
-    /* 本轮回调中新按下的键（相对上一轮采样）。长按不会重复触发，
-     * 连发由 UI_APPLY_EVT 里的重复定时器负责。 */
-    uint8_t pressed = (uint8_t)(keys & (uint8_t)~key_last_keys);
 
-    key_last_keys = keys;
+    (void)keys; /* 按下由中断队列给出，keys 仅保留给以后电平相关的逻辑 */
+
+    /* 排查连按丢事件用：每次回调打一行，设成 0 可关闭（会占一点 FLASH）。 */
+#define KEY_EVT_TRACE  1
+#if KEY_EVT_TRACE
+    if(pressed)
+    {
+        PRINT("key evt %02x t=%u scr=%u fld=%u ed=%u\n", (unsigned int)pressed,
+              (unsigned int)get_current_time(), (unsigned int)app_screen,
+              (unsigned int)time_set_field, (unsigned int)time_set_editing);
+    }
+#endif
 
     /* 开机选择页：键1/键2 切换高亮项，键3 进入当前高亮项。
      * 动作只改状态，刷屏和按键提示音都交给 UI_APPLY_EVT 在松开后执行
@@ -1637,7 +1670,7 @@ void button_changed(uint8_t keys)
     }
 
     /* 手动设时页（两级操作）：
-     *   导航态：键1/键2 移动高亮项（年份..分钟 / 返回 / 保存），键3 进入编辑或执行
+     *   导航态：键1/键2 移动高亮项（年份..分钟 / 保存 / 返回），键3 进入编辑或执行
      *   编辑态：键1/键2 调值（按住连发），键3 退出编辑（横杠消失） */
     if(app_screen == APP_SCREEN_TIME_SET)
     {
@@ -1670,7 +1703,7 @@ void button_changed(uint8_t keys)
         return;
     }
 
-    if(keys & HAL_KEY_SW_1){
+    if(pressed & HAL_KEY_SW_1){
         uint32_t current_time = get_current_time();
         if(current_time - k_s.timestamp_key1 < 600){
             if (notif_attr_app_id_latest.attr_id ==
@@ -1698,7 +1731,7 @@ void button_changed(uint8_t keys)
         k_s.timestamp_key1 = current_time;
     }
 
-    if(keys & HAL_KEY_SW_2){
+    if(pressed & HAL_KEY_SW_2){
         uint32_t current_time = get_current_time();
         if(current_time - k_s.timestamp_key2 > KEY_DEBOUNCE_MS){
             if(app_screen == APP_SCREEN_NOTIFICATION_DETAIL){

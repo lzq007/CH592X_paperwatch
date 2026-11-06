@@ -46,9 +46,14 @@ void BUZZER_Stop(void);
 void BUZZER_NotifyBeep(void);
 
 /**
- * @brief   按键反馈：单声短鸣（约 40ms），独立于"滴滴"状态机
+ * @brief   按键反馈：单声短鸣（约 30ms），独立于"滴滴"状态机
  */
 void BUZZER_KeyBeep(void);
+
+/**
+ * @brief   在 GPIO 中断里立即启动按键提示音（非阻塞，PWM 中断计时关断）
+ */
+void BUZZER_KeyBeepIrq(void);
 
 /**
  * @brief   设置蜂鸣器总开关（关闭后提示音与按键音都不响）

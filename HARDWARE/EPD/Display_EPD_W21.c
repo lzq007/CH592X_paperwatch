@@ -2,17 +2,39 @@
 #include "Display_EPD_W21.h"
 #include "CH59x_common.h"
 
+/* 刷屏是阻塞流程，TMOS 轮询停摆；在等待忙碌的循环里穿插按键采样，
+ * 否则刷屏期间连续快按会丢键（松手后的低电平采不到）。 */
+extern void HAL_KeyScanHook(void);
+
 //Delay Functions（改用 CH59x 的毫秒延时）
 #define delay_xms(x)   DelayMs(x)
 
 ////////////////////////////////////E-paper demo//////////////////////////////////////////////////////////
 //Busy function
 void Epaper_READBUSY(void)
-{ 
+{
+  uint16_t spin = 0;
+  uint16_t guard = 0;
+
   while(1)
   {	 //=1 BUSY
+     /* 这里是极紧凑的忙等，每轮都采样按键会把整个刷新拖慢一个数量级，
+      * 整屏刷新甚至能超过 BLE 连接超时。按轮数节流：约每 0.5ms 采样一次，
+      * 对按键（松手低电平持续几十 ms 以上）已经足够。 */
+     if(++spin >= 2048)
+     {
+         spin = 0;
+         HAL_KeyScanHook();
+         /* 面板异常时 BUSY 可能一直不释放。没有超时保护的话主循环会永久
+          * 阻塞，BLE 应用层不再响应，手机侧表现为连接被断开。 */
+         if(++guard >= 20000)
+         {
+             PRINT("  [EPD] busy timeout\n");
+             break;
+         }
+     }
      if(isEPD_W21_BUSY==0) break;
-  }  
+  }
 }
 //Full screen refresh initialization
 void EPD_HW_Init(void)

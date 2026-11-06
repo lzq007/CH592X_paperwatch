@@ -380,6 +380,7 @@ static void epd_refresh_status_window(void)
 {
     EPD_HW_Init_GUI();
     EPD_Display_FastSync(EPD_Image, EPD_Image_prev);
+    EPD_DeepSleep();
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
 }
 
@@ -866,6 +867,10 @@ static void epd_refresh_frame(uint8_t force_full, uint8_t notify_buzzer)
         }
     }
 
+    /* 屏保内容后立刻让面板进深度睡眠：面板待机电流远高于驱动 IC 睡眠态，
+     * 而屏幕内容在断电前会一直保持，不需要面板持续供电。 */
+    EPD_DeepSleep();
+
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
 
     if(notify_buzzer)
@@ -958,11 +963,12 @@ static void epd_show_clock_demo(const RX8010SJ_Time *time, uint8_t has_message,
     epd_draw_scaled_string_centered(clock_y, hhmm, EPD_CLOCK_FONT,
                                     EPD_CLOCK_SCALE, BLACK);
 
-    /* 本帧是否本应走全刷。epd_force_full_refresh_once 是显式请求，必须能
-     * 单独触发全刷（例如蓝牙同步成功后从状态页切到时钟页，此时 BLE 已连接、
-     * epd_can_full_refresh() 为假，且调用方走的是 Partial 接口）。 */
-    epd_needs_full = (uint8_t)((epd_can_full_refresh() ||
-                                epd_force_full_refresh_once) &&
+    /* 本帧是否本应走全刷。
+     * 蓝牙连接期间一律局刷：全刷要死等面板波形 3-5 秒，这段时间 TMOS 完全
+     * 停摆，会顶到 6 秒的监督超时把链路拖断（同步成功后从状态页切回时钟页
+     * 正好落在这个窗口里）。显式全刷请求不清除，留到断开后由下一次时钟刷新
+     * 补上，残影最终会被清掉。 */
+    epd_needs_full = (uint8_t)(epd_can_full_refresh() &&
                                (force_full || epd_need_full ||
                                 epd_force_full_refresh_once ||
                                 epd_refresh_count >= EPD_CLOCK_REFRESH_CNT));
@@ -991,6 +997,9 @@ static void epd_show_clock_demo(const RX8010SJ_Time *time, uint8_t has_message,
         EPD_Display_FastSync(EPD_Image, EPD_Image_prev);
         epd_refresh_clock_frame(0);
     }
+
+    /* 波形结束后让面板进深度睡眠，屏幕内容保持不变 */
+    EPD_DeepSleep();
 
     epd_bt_icon_rendered = epd_bt_icon_target;
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
@@ -1430,7 +1439,7 @@ static void epd_time_set_draw_values(const RX8010SJ_Time *time, uint8_t field,
     ts_field_rect_t rc;
     char date_str[16];
     char time_str[8];
-    uint8_t highlight = (uint8_t)(field < EPD_TS_BACK);
+    uint8_t highlight = (uint8_t)(field <= EPD_TS_MINUTE);
     uint8_t char_idx = 0;
     uint8_t char_len = 0;
     uint8_t in_date_row = (uint8_t)(field <= EPD_TS_DAY);

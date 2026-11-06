@@ -79,7 +79,8 @@
 #define BLE_MAC                             FALSE
 #endif
 #ifndef DCDC_ENABLE
-#define DCDC_ENABLE                         FALSE
+/* 启用内部 DC-DC：硬件需在 VSW 与 VDCID 之间有 10uH 电感、VDCID 对地 4.7uF 电容 */
+#define DCDC_ENABLE                         TRUE
 #endif
 #ifndef HAL_SLEEP
 #define HAL_SLEEP                           FALSE
