@@ -14,7 +14,9 @@
 #ifdef CONFIG_ANCS_ATTR_PARSER_DBG
 #define LOG_DBG PRINT
 #else
-#define LOG_DBG
+/* 必须写成变参宏：只写 #define LOG_DBG 的话，LOG_DBG("...") 会展开成
+ * ("..."); 这种只有副作用的表达式语句，编译时报 -Wunused-value。 */
+#define LOG_DBG(...)
 #endif
 
 static bool all_req_attrs_parsed(struct bt_ancs_client *ancs_c)

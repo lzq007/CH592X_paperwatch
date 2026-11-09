@@ -14,7 +14,8 @@
 #ifdef CONFIG_ANCS_APP_ATTR_GET_DBG
 #define LOG_DBG     PRINT
 #else
-#define LOG_DBG
+/* 同理：变参空宏，避免 LOG_DBG("...") 展开成无副作用的表达式语句。 */
+#define LOG_DBG(...)
 #endif
 
 struct buf_simple {

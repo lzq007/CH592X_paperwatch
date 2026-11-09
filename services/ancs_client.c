@@ -520,8 +520,6 @@ int bt_ancs_request_app_attr(struct bt_ancs_client *ancs_c,
  */
 void Ancs_handleNotification(gattMsgEvent_t *pMsg)
 {
-  static uint8_t importantAlertCnt = 0;
-
   uint8_t i;
   // Look up the handle in the handle cache
   for (i = 0; i < HDL_CACHE_LEN; i++)

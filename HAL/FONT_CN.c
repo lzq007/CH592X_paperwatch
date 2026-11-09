@@ -16,6 +16,7 @@
 
 /******************************************************************************/
 /* 头文件包含 */
+#include "CONFIG.h"        /* tmos_memset / tmos_memcpy 声明在 CH59xBLE_LIB.h 里 */
 #include "CH59x_common.h"
 #include "GUI_Paint.h"
 #include "font_gb2312_16.h"
