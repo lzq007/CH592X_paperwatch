@@ -841,6 +841,9 @@ void EPD_UpdateClockMessageIcon(uint8_t show)
 
     EPD_HW_Init_GUI();
     EPD_Display_FastSync(EPD_Image, EPD_Image_prev);
+    /* 刷完必须让面板深睡：局部刷新路径不会自动进低功耗，
+     * 漏掉这一步待机会从 11µA 升到 68µA。 */
+    EPD_DeepSleep();
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
 }
 
@@ -1405,6 +1408,7 @@ void EPD_Show_BootMenu(uint8_t bt_highlight, uint8_t force_redraw)
     EPD_PartRefresh_Window(BOOT_MENU_WIN_X, BOOT_MENU_WIN_Y,
                            EPD_Image, EPD_Image_prev,
                            BOOT_MENU_WIN_W, BOOT_MENU_WIN_H);
+    EPD_DeepSleep();
 
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
     epd_boot_menu_highlight = highlight;
@@ -1651,6 +1655,7 @@ void EPD_Show_TimeSet(const MCU_RTC_Time *time, uint8_t field, uint8_t editing)
     EPD_PartRefresh_Window(TS_WIN_X, TS_WIN_Y,
                            EPD_Image, EPD_Image_prev,
                            TS_WIN_W, TS_WIN_H);
+    EPD_DeepSleep();
 
     epd_time_set_last_field = field;
     epd_time_set_last_editing = editing;
@@ -1756,6 +1761,7 @@ void EPD_Show_SetMenu(uint8_t selection, uint8_t buzzer_on, uint8_t force_redraw
     EPD_PartRefresh_Window(SET_MENU_WIN_X, SET_MENU_WIN_Y,
                            EPD_Image, EPD_Image_prev,
                            SET_MENU_WIN_W, SET_MENU_WIN_H);
+    EPD_DeepSleep();
 
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
     epd_set_menu_sel = sel;

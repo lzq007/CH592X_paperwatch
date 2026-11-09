@@ -121,10 +121,9 @@ void HalKeyConfig(halKeyCBack_t cback)
     /* Register the callback fucntion */
     pHalKeyProcessFunction = cback;
 
-    /* 松开检测仍需周期任务：边沿中断只能告诉我们"按下了"，
-     * 知道"已松开"要靠采样。tmos 的 tick 是 625us，周期要用
-     * MS1_TO_SYSTEM_TIME 转换，直接传毫秒值会变成约 19ms。 */
-    tmos_start_task(halTaskID, HAL_KEY_EVENT, MS1_TO_SYSTEM_TIME(HAL_KEY_POLLING_VALUE));
+    /* 松开检测靠采样：边沿中断只能告诉我们"按下了"，知道"已松开"要读电平。
+     * 但这里不再启动常驻轮询——按下时由中断投递 HAL_KEY_EVENT，
+     * 任务里读到全部松开就停止排期，空闲期间没有任何周期性唤醒。 */
 }
 
 /**************************************************************************************************
@@ -208,6 +207,8 @@ static void keyNotify(void)
     halKeyIrqPending = 1;
     /* 只投递 TMOS 事件，由任务上下文执行按键回调 */
     tmos_set_event(halTaskID, HAL_KEY_IRQ_EVENT);
+    /* 空闲时没有周期性轮询，靠这次按下把"松开检测"启动起来 */
+    tmos_set_event(halTaskID, HAL_KEY_EVENT);
 }
 
 /**************************************************************************************************

@@ -2058,13 +2058,15 @@ int main(void)
 #endif
     SetSysClock(CLK_SOURCE_PLL_60MHz);
 #if(defined(HAL_SLEEP)) && (HAL_SLEEP == TRUE)
-    /* 停放所有引脚（输入上拉，避免悬空输入漏电）。蜂鸣器 PB4 必须排除：
-     * 内部上拉会把 AO3400 栅极拉高，而 PWM 尚未初始化，无源蜂鸣器绕组
-     * 直接通直流（仅几十欧），瞬间上百 mA 会把电池电压拉塌。 */
+    /* 停放所有引脚，一律下拉：本板各信号线外部都是常态低电平（按键按下才
+     * 拉高、墨水屏 BUSY 空闲为低），用上拉会持续灌电流——实测同一固件
+     * 上拉停放 195µA、下拉停放 4.6µA。
+     * PB4 是蜂鸣器 MOS 栅极，必须主动拉低；PB23 是复位键，保持高电平，
+     * 否则下降沿会触发软件复位导致无限重启。 */
     GPIOB_ResetBits(GPIO_Pin_4);
     GPIOB_ModeCfg(GPIO_Pin_4, GPIO_ModeOut_PP_5mA);
-    GPIOA_ModeCfg(GPIO_Pin_All, GPIO_ModeIN_PU);
-    GPIOB_ModeCfg(GPIO_Pin_All & ~GPIO_Pin_4, GPIO_ModeIN_PU);
+    GPIOA_ModeCfg(GPIO_Pin_All, GPIO_ModeIN_PD);
+    GPIOB_ModeCfg(GPIO_Pin_All & ~GPIO_Pin_4 & ~GPIO_Pin_23, GPIO_ModeIN_PD);
 #endif
 #ifdef DEBUG
     GPIOA_SetBits(bTXD1);

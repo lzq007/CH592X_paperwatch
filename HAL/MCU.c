@@ -218,7 +218,12 @@ tmosEvents HAL_ProcessEvent(tmosTaskID task_id, tmosEvents events)
     {
 #if(defined HAL_KEY) && (HAL_KEY == TRUE)
         HAL_KeyPoll(); /* 采样一次，主要用于识别"已松开" */
-        tmos_start_task(halTaskID, HAL_KEY_EVENT, MS1_TO_SYSTEM_TIME(HAL_KEY_POLLING_VALUE));
+        /* 只有还按着才继续轮询：全部松开后不再排期，空闲时就没有周期性唤醒。
+         * 下一次按下由 GPIO 边沿中断重新投递本事件。 */
+        if(HalKeyRead() != 0)
+        {
+            tmos_start_task(halTaskID, HAL_KEY_EVENT, MS1_TO_SYSTEM_TIME(HAL_KEY_POLLING_VALUE));
+        }
 #endif
         return events ^ HAL_KEY_EVENT;
     }

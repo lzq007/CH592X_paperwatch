@@ -592,10 +592,12 @@ void EPD_PartRefresh_WindowsExample(const unsigned char *new_img,
 }
 //Deep sleep function   
 void EPD_DeepSleep(void)
-{  	
+{
   EPD_W21_WriteCMD(0x10); //Enter deep sleep
-  EPD_W21_WriteDATA(0x01); 
+  EPD_W21_WriteDATA(0x01);
   delay_xms(100);
+  /* 这里不要改引脚方向：面板模块这几根控制线外部是上拉/由面板驱动的，
+   * 改成下拉会持续灌电流（实测 68µA → 270µA）。保持推挽输出即可。 */
 }
 
 //Partial refresh write address and data

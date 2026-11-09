@@ -135,8 +135,8 @@
 						"defined_symbols": [
 							"CLK_OSC32K=0",
 							"HAL_KEY=1",
-							"HAL_SLEEP=1",
-							"CONFIG_RISCV"
+							"CONFIG_RISCV",
+							"HAL_SLEEP=1"
 						],
 						"undefined_symbols": []
 					},
@@ -362,7 +362,7 @@
 	"flashConfig": {
 		"mcutype": "CH59x",
 		"address": "0x00000000",
-		"target_path": "obj/CH592X_paperwatch.hex",
+		"target_path": "obj/test-deepsleep-all.hex",
 		"clkSpeed": "High",
 		"debug_interface_mode": "",
 		"erase": true,

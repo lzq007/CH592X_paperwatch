@@ -47,14 +47,16 @@ extern uint8_t App_TimeSyncUiActive(void);
 #define DEFAULT_DESIRED_SLAVE_LATENCY        0
 
 
-// Minimum connection interval (units of 1.25ms)
-#define DEFAULT_UPDATE_MIN_CONN_INTERVAL    24
+// Minimum connection interval (units of 1.25ms)：100ms
+#define DEFAULT_UPDATE_MIN_CONN_INTERVAL    80
 
-// Maximum connection interval (units of 1.25ms)
-#define DEFAULT_UPDATE_MAX_CONN_INTERVAL    40
+// Maximum connection interval (units of 1.25ms)：200ms
+#define DEFAULT_UPDATE_MAX_CONN_INTERVAL    160
 
-// Slave latency to use parameter update
-#define DEFAULT_UPDATE_SLAVE_LATENCY        0
+/* Slave latency：允许跳过 4 个连接事件，空闲时实际约 0.5~1s 才醒一次。
+ * 监督超时 6s 远大于 (latency+1)×interval，iOS 会接受。
+ * 代价：通知到达延迟最多约 1s。 */
+#define DEFAULT_UPDATE_SLAVE_LATENCY        4
 
 // Supervision timeout value (units of 10ms)
 // Keep this long enough to cover EPD refresh bursts.
