@@ -74,6 +74,13 @@ uint8_t BUZZER_IsEnabled(void);
  */
 uint8_t BUZZER_IsBeeping(void);
 
+/**
+ * @brief   查询蜂鸣器当前是否正在驱动 PWM（通知音或按键音）
+ *
+ * @return  1=PWM 正在输出，0=静音
+ */
+uint8_t BUZZER_IsActive(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -102,6 +102,14 @@ uint16_t FONT_CN_DrawString(uint16_t x, uint16_t y, const char *str,
             cur_x += Font16.Width;
             str++;
         }
+        else if((uint8_t)*str >= 0xF0)
+        {
+            /* 4 字节 UTF-8（emoji 等）：字库不支持，整段跳过 */
+            str++;
+            if(*str) str++;
+            if(*str) str++;
+            if(*str) str++;
+        }
         else if((uint8_t)*str >= 0xE0)
         {
             /* UTF-8 3 字节（汉字）→ GB2312 */
@@ -116,12 +124,17 @@ uint16_t FONT_CN_DrawString(uint16_t x, uint16_t y, const char *str,
 
             /* Unicode → GB2312（查表） */
             uint8_t qu, wei;
-            if(FONT_CN_UniToGB2312(uni, &qu, &wei))
+            if(FONT_CN_UniToGB2312(uni, &qu, &wei) &&
+               FONT_CN_GetGlyph(qu, wei, glyph))
             {
-                if(FONT_CN_GetGlyph(qu, wei, glyph))
-                {
-                    FONT_CN_DrawGlyph(cur_x, y, glyph, fg);
-                }
+                FONT_CN_DrawGlyph(cur_x, y, glyph, fg);
+            }
+            else
+            {
+                /* 字库只收了一级汉字（B0~D7），二级汉字和生僻字查不到。
+                 * 画一个问号占位，避免整字消失、看起来像丢内容。 */
+                Paint_DrawChar(cur_x, (uint16_t)(y + FONT_CN_ASCII_Y_OFFSET),
+                               '?', &Font16, WHITE, fg);
             }
             cur_x += GB2312_FONT_W;
             cnt++;
@@ -198,7 +211,13 @@ uint8_t FONT_CN_UniToGB2312(uint16_t uni, uint8_t *qu, uint8_t *wei)
         }
         else
         {
-            hi = (mid > 0) ? (mid - 1) : 0;
+            /* mid 为 0 时不能再减，否则 lo/hi 都停在 0，目标码点小于
+             * 表首项会让 hi 一直保持 0，循环永不退出（emoji 等非法码点） */
+            if(mid == 0)
+            {
+                break;
+            }
+            hi = (uint16_t)(mid - 1);
         }
     }
     return 0;

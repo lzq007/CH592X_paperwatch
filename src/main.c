@@ -22,7 +22,7 @@
 #include "time_units.h"
 #include "timesyncservice.h"
 #include "EPD_Display.h"
-#include "RX8010SJ.h"
+#include "MCU_RTC.h"
 
 
 static void bt_ancs_notification_source_handler(struct bt_ancs_client *ancs_c,
@@ -63,6 +63,8 @@ static struct bt_ancs_attr notif_attr_app_id_latest;
 static uint8_t attr_appid[ATTR_DATA_SIZE];
 static uint8_t attr_title[ATTR_DATA_SIZE];
 static uint8_t attr_message[ATTR_DATA_SIZE];
+/* 最近一次 Message 属性的实际回传长度：达到 ATTR_DATA_SIZE 说明被截断 */
+static uint8_t attr_message_len;
 /* 当前未使用：这些 ANCS 属性未在 ancs_init 中注册，暂不接收 */
 /* static uint8_t attr_message_size[ATTR_DATA_SIZE]; */
 /* static uint8_t attr_date[ATTR_DATA_SIZE]; */
@@ -139,7 +141,7 @@ static app_screen_t app_screen = APP_SCREEN_BOOT_MENU;
 /* 开机选择页当前高亮项：0=手动设定时间，1=蓝牙时间同步 */
 static uint8_t boot_menu_bt_highlight = 0;
 /* 手动设时：可编辑副本 + 当前字段（epd_timeset_field_t） */
-static RX8010SJ_Time time_set_value;
+static MCU_RTC_Time time_set_value;
 static uint8_t time_set_field = 0;
 /* 设时页编辑态：0=导航（键1/2 选高亮项），1=编辑当前项（键1/2 调值） */
 static uint8_t time_set_editing = 0;
@@ -157,20 +159,44 @@ static uint8_t notification_icon_clear_pending = 0;
 static uint8_t msg_icon_shown = 0;
 static uint8_t clock_time_valid = 0;
 static uint8_t clock_error_shown = 0;
-static RX8010SJ_Time clock_time_last;
+static MCU_RTC_Time clock_time_last;
 static volatile uint8_t time_sync_session_active = 0;
 static volatile uint8_t time_sync_restore_to_waiting = 0;
 static volatile uint8_t time_sync_status_visible = 0;
 /* 上一次打印过的 RTC 秒值：细粒度轮询下按秒节流串口输出 */
 static uint8_t clock_print_last_second = 0xFF;
 
+/* 消息正文显示缓冲：在 32 字节接收上限之外多留 4 字节放省略号 */
+#define NOTIF_MSG_MAX   36
+
 static struct {
     uint8_t appid[ATTR_DATA_SIZE];
     uint8_t title[ATTR_DATA_SIZE];
-    uint8_t message[ATTR_DATA_SIZE];
+    uint8_t message[NOTIF_MSG_MAX];
 } epd_pending;
 
-static uint8_t clock_time_changed(const RX8010SJ_Time *now)
+/* 消息历史环形缓冲：保留最近 4 条，满了自动覆盖最旧的一条。
+ * 详情页用 PB6（上翻，更早）/ PB12（下翻，更新）浏览。
+ * 条数受 RAM 限制：开启 HAL_SLEEP 后 LowPower_Sleep 要常驻 RAM，
+ * 每条记录 76 字节，只能留 4 条。 */
+#define NOTIF_HISTORY_MAX       4
+#define NOTIF_HISTORY_APP_MAX   12
+#define NOTIF_HISTORY_TITLE_MAX 24
+
+typedef struct
+{
+    uint32_t uid;
+    uint8_t  appid[NOTIF_HISTORY_APP_MAX];
+    uint8_t  title[NOTIF_HISTORY_TITLE_MAX];
+    uint8_t  message[NOTIF_MSG_MAX];
+} notif_history_t;
+
+static notif_history_t notif_history[NOTIF_HISTORY_MAX];
+static uint8_t notif_history_count = 0;   /* 已保存条数，<= NOTIF_HISTORY_MAX */
+static uint8_t notif_history_head = 0;    /* 下一条写入位置 */
+static uint8_t notif_view_pos = 0;        /* 详情页当前查看位置，0 = 最新 */
+
+static uint8_t clock_time_changed(const MCU_RTC_Time *now)
 {
     if(!clock_time_valid)
     {
@@ -189,7 +215,7 @@ static uint8_t clock_time_changed(const RX8010SJ_Time *now)
     return 0;
 }
 
-static uint8_t clock_date_changed(const RX8010SJ_Time *now)
+static uint8_t clock_date_changed(const MCU_RTC_Time *now)
 {
     if(!clock_time_valid)
     {
@@ -202,7 +228,7 @@ static uint8_t clock_date_changed(const RX8010SJ_Time *now)
                      now->weekday != clock_time_last.weekday);
 }
 
-static void clock_render(const RX8010SJ_Time *now)
+static void clock_render(const MCU_RTC_Time *now)
 {
     /* 蓝牙图标状态变化时强制一次局刷：覆盖层/日期变化会走全刷波形，屏幕呈现的
      * 是旧图标，与 EPD_Image_prev 基准错位后快刷无法再擦除，必须借局刷把新帧
@@ -260,6 +286,16 @@ static uint8_t time_sync_ui_active(void)
                      time_sync_status_visible);
 }
 
+/* 蓝牙时间同步界面（等待页/结果页）是否正占据屏幕。
+ * 与 time_sync_ui_active() 不同，这里不含开机页/设时页/设置页：
+ * 断开连接时据此决定是否保留覆盖层，避免同步等待页被时钟页顶掉。 */
+uint8_t App_TimeSyncUiActive(void)
+{
+    return (uint8_t)(time_sync_session_active ||
+                     time_sync_restore_to_waiting ||
+                     time_sync_status_visible);
+}
+
 static void time_sync_begin_session(void)
 {
     tmos_stop_task(appTaskID, TIME_SYNC_RESTORE_EVT);
@@ -275,7 +311,7 @@ static void time_sync_begin_session(void)
 
 static void time_sync_show_clock(void)
 {
-    RX8010SJ_Time now;
+    MCU_RTC_Time now;
 
     app_screen = APP_SCREEN_CLOCK;
     /* 进入时钟页即恢复正常广播：ANCS 通知需要手机能随时重连 */
@@ -295,7 +331,7 @@ static void time_sync_show_clock(void)
     }
 
     PRINT("[sync] render clock\n");
-    if(RX8010SJ_ReadTime(&now))
+    if(MCU_RTC_ReadTime(&now))
     {
         clock_render(&now);
     }
@@ -326,7 +362,7 @@ static uint8_t days_in_month(uint16_t year, uint8_t month)
     return days[(month >= 1 && month <= 12) ? (month - 1) : 0];
 }
 
-static void clock_print_time(const char *tag, const RX8010SJ_Time *t);
+static void clock_print_time(const char *tag, const MCU_RTC_Time *t);
 
 /* 按键动作只改状态并置 pending，刷新统一在按键松开后做一次。
  * 原因：e-paper 刷新是阻塞的（设时页整屏重绘可达数百毫秒），在回调里刷屏会
@@ -527,7 +563,9 @@ static void time_set_enter(void)
     app_screen = APP_SCREEN_TIME_SET;
     /* 设时页也停止广播，避免设置过程中被手机搜到 */
     Ancs_SetAdvertising(0);
-    /* 从选择页整屏切换到设时页，走一次全刷避免大面积残影 */
+    /* 每次进入都整页重绘并全刷：不置脏会导致复用时走窗口局刷，
+     * 上一次的编辑状态和上一页内容会残留在窗口之外。 */
+    EPD_TimeSet_Invalidate();
     EPD_RequestFullRefreshOnce();
     ui_pending = UI_PENDING_ENTER_TIME_SET;
 }
@@ -557,7 +595,7 @@ static void set_menu_leave(void)
     clock_force_refresh = 1;
     ui_pending = UI_PENDING_NONE;
 
-    if(RX8010SJ_ReadTime(&clock_time_last))
+    if(MCU_RTC_ReadTime(&clock_time_last))
     {
         clock_time_valid = 1;
     }
@@ -591,7 +629,7 @@ static void set_menu_activate(void)
 
 static void time_set_adjust(int8_t delta)
 {
-    RX8010SJ_Time *t = &time_set_value;
+    MCU_RTC_Time *t = &time_set_value;
 
     /* 只有编辑态且选中项是时间字段时才改数值 */
     if(!time_set_editing || time_set_field > EPD_TS_MINUTE)
@@ -692,7 +730,7 @@ static void time_set_move(int8_t dir)
 /* 设时页的统一刷新：数值/字段变化做窗口局刷，保存时整页刷 + 写 RTC */
 static void time_set_apply_pending(void)
 {
-    RX8010SJ_Time verify;
+    MCU_RTC_Time verify;
     static const uint8_t month_offset[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
     uint16_t weekday_year;
 
@@ -724,7 +762,7 @@ static void time_set_apply_pending(void)
                                        time_set_value.day) % 7);
     time_set_value.second = 0;
 
-    if(!RX8010SJ_SetTime(&time_set_value))
+    if(!MCU_RTC_SetTime(&time_set_value))
     {
         EPD_Show_TimeSetFail();
         tmos_start_task(appTaskID, TIME_SET_RESTORE_EVT,
@@ -732,7 +770,7 @@ static void time_set_apply_pending(void)
         return;
     }
 
-    RX8010SJ_ReadTime(&verify);
+    MCU_RTC_ReadTime(&verify);
     clock_print_time("[timeset] set ", &time_set_value);
     clock_print_time("[timeset] rtc ", &verify);
     clock_time_last = time_set_value;
@@ -875,6 +913,172 @@ static const char *app_name_lookup(const char *pkg)
     return NULL;
 }
 
+/* 按 UTF-8 字符边界拷入，装不下时在末尾补 "..."。
+ * truncated 为真表示源字符串在协议层就被截断（attr_len 达到接收上限），
+ * 即使本次刚好拷完也要补省略号，让用户知道后面还有内容。 */
+/* 消息正文最多显示 8 个字符，超出部分用省略号 */
+#define NOTIF_MSG_MAX_CHARS  8
+
+static void copy_text_with_ellipsis(uint8_t *dst, uint16_t dst_size,
+                                    const uint8_t *src, uint16_t src_len,
+                                    uint16_t max_chars, uint8_t truncated)
+{
+    uint16_t n = 0, i = 0, chars = 0;
+    uint16_t limit = (dst_size > 4) ? (uint16_t)(dst_size - 4) : 0;
+
+    if(!dst || !src || dst_size == 0)
+    {
+        return;
+    }
+
+    while(i < src_len && src[i] != '\0')
+    {
+        uint8_t c = src[i];
+        uint8_t clen = (uint8_t)((c < 0x80) ? 1 : ((c >= 0xF0) ? 4 : ((c >= 0xE0) ? 3 : 2)));
+
+        /* 字符数到上限：后面的内容一律用省略号代替 */
+        if(max_chars && chars >= max_chars)
+        {
+            truncated = 1;
+            break;
+        }
+
+        /* 末尾只剩半个字符：说明接收端就被截断了，不能再把后面的
+         * 缓冲垃圾字节拼进来（拼出的非法编码画不出来，还会吃掉一个字位） */
+        if((uint16_t)(i + clen) > src_len)
+        {
+            truncated = 1;
+            break;
+        }
+        if((uint16_t)(n + clen) > limit)
+        {
+            truncated = 1;
+            break;
+        }
+        /* 属性数据的末尾可能被库补了 '\0'，或正好断在字符中间。
+         * 必须逐字节检查，否则会把 0x00 当成字符的一部分写进字符串：
+         * 字符串在中间就结束，后面追加的省略号排在 NUL 之后，永远显示不出来。 */
+        {
+            uint8_t k, bad = 0;
+
+            for(k = 0; k < clen; k++)
+            {
+                if(src[i + k] == '\0')
+                {
+                    bad = 1;
+                    break;
+                }
+            }
+            if(bad)
+            {
+                truncated = 1;
+                break;
+            }
+        }
+        while(clen--)
+        {
+            dst[n++] = src[i++];
+        }
+        chars++;
+    }
+
+    if(i < src_len && src[i] != '\0')
+    {
+        truncated = 1;
+    }
+
+    /* iOS 会把它自己截断的消息末尾补成 "…"（U+2026，UTF-8: E2 80 A6）。
+     * 字库里没有这个字形，画出来是空白，所以去掉它，改用我们自己的省
+     * 略号标记，交给绘制代码画成看得见的方块。 */
+    while(n >= 3 &&
+          dst[n - 3] == 0xE2 && dst[n - 2] == 0x80 && dst[n - 1] == 0xA6)
+    {
+        n = (uint16_t)(n - 3);
+        truncated = 1;
+    }
+
+    if(truncated && (uint16_t)(n + 3) < dst_size)
+    {
+        dst[n++] = '.';
+        dst[n++] = '.';
+        dst[n++] = '.';
+    }
+
+    dst[n] = '\0';
+}
+
+/* 把当前 epd_pending 写入历史。appid/title/message 是分三次到达的，
+ * 同一 UID 会重复回传，这里只更新对应那一条。 */
+static void notif_history_store(void)
+{
+    uint8_t i, idx = 0;
+
+    for(i = 0; i < notif_history_count; i++)
+    {
+        idx = (uint8_t)((notif_history_head + NOTIF_HISTORY_MAX - 1 - i) % NOTIF_HISTORY_MAX);
+        if(notif_history[idx].uid == notification_latest.notif_uid)
+        {
+            break;
+        }
+    }
+
+    if(i == notif_history_count)
+    {
+        idx = notif_history_head;
+        notif_history[idx].uid = notification_latest.notif_uid;
+        notif_history_head = (uint8_t)((notif_history_head + 1) % NOTIF_HISTORY_MAX);
+        if(notif_history_count < NOTIF_HISTORY_MAX)
+        {
+            notif_history_count++;
+        }
+    }
+
+    tmos_memcpy(notif_history[idx].appid, epd_pending.appid, sizeof(notif_history[idx].appid));
+    notif_history[idx].appid[sizeof(notif_history[idx].appid) - 1] = '\0';
+    tmos_memcpy(notif_history[idx].title, epd_pending.title, sizeof(notif_history[idx].title));
+    notif_history[idx].title[sizeof(notif_history[idx].title) - 1] = '\0';
+    tmos_memcpy(notif_history[idx].message, epd_pending.message, sizeof(notif_history[idx].message));
+    notif_history[idx].message[sizeof(notif_history[idx].message) - 1] = '\0';
+}
+
+/* 显示历史中第 pos 条（0 = 最新）。 */
+static void notif_history_show(uint8_t pos)
+{
+    uint8_t idx;
+
+    if(pos >= notif_history_count)
+    {
+        return;
+    }
+
+    idx = (uint8_t)((notif_history_head + NOTIF_HISTORY_MAX - 1 - pos) % NOTIF_HISTORY_MAX);
+    notif_view_pos = pos;
+    EPD_Show_NotificationSilent((char *)notif_history[idx].appid,
+                                (char *)notif_history[idx].title,
+                                (char *)notif_history[idx].message);
+}
+
+/* 进入通知详情页：优先显示历史里最新的一条，历史为空时退回当前缓存。
+ * PB6/PB12 在时钟页都走这里，避免"没置未读标志就看不了消息"。 */
+static void enter_notification_detail(void)
+{
+    app_screen = APP_SCREEN_NOTIFICATION_DETAIL;
+    notification_pending_during_detail = 0;
+    EPD_SetOverlayLock(1);
+    notif_view_pos = 0;
+
+    if(notif_history_count > 0)
+    {
+        notif_history_show(0);
+    }
+    else
+    {
+        EPD_Show_NotificationSilent((char *)epd_pending.appid,
+                                    (char *)epd_pending.title,
+                                    (char *)epd_pending.message);
+    }
+}
+
 static void epd_queue_refresh(void)
 {
     /* App 名：优先查映射表的中文名，没有则回退到包名 */
@@ -891,17 +1095,28 @@ static void epd_queue_refresh(void)
     }
     tmos_memcpy(epd_pending.title, attr_title, sizeof(epd_pending.title));
     epd_pending.title[sizeof(epd_pending.title) - 1] = '\0';
-    tmos_memcpy(epd_pending.message, attr_message, sizeof(epd_pending.message));
-    epd_pending.message[sizeof(epd_pending.message) - 1] = '\0';
+    copy_text_with_ellipsis(epd_pending.message, sizeof(epd_pending.message),
+                            attr_message, (uint16_t)attr_message_len,
+                            NOTIF_MSG_MAX_CHARS,
+                            (uint8_t)(attr_message_len >= ATTR_DATA_SIZE));
+    {
+        uint16_t mlen = (uint16_t)strlen((char *)epd_pending.message);
+        const uint8_t *t = &epd_pending.message[(mlen >= 4) ? (mlen - 4) : 0];
+
+        PRINT("  [EPD] msg raw=%u len=%u tail=%02X,%02X,%02X,%02X\n",
+              (unsigned int)attr_message_len, (unsigned int)mlen,
+              t[0], t[1], t[2], t[3]);
+    }
     notification_unread = 1;
     notification_pending_during_detail =
         (uint8_t)(app_screen == APP_SCREEN_NOTIFICATION_DETAIL);
+    notif_history_store();
     tmos_set_event(appTaskID, EPD_REFRESH_EVT);
 }
 
 /* 串口时间打印：输出 RTC 读到的完整时间（含秒与星期）。
  * 墨水屏时钟页只画 HH:MM，无法从屏幕上判断秒级偏差，只能靠串口比对。 */
-static void clock_print_time(const char *tag, const RX8010SJ_Time *t)
+static void clock_print_time(const char *tag, const MCU_RTC_Time *t)
 {
     PRINT("%s %04u-%02u-%02u %02u:%02u:%02u w%u\n", tag,
           (unsigned int)t->year, (unsigned int)t->month, (unsigned int)t->day,
@@ -909,14 +1124,14 @@ static void clock_print_time(const char *tag, const RX8010SJ_Time *t)
           (unsigned int)t->weekday);
 }
 
-/* 时钟轮询节拍。RX8010SJ 是外部 RTC，走自己的晶振，其秒沿与 MCU 定时器没有
+/* 时钟轮询节拍。片内 RTC 走 32.768kHz LSE，其秒沿与 MCU 定时器没有
  * 相位关系，也无法读取亚秒相位。常规按 1 秒轮询；进入秒值 58 后改为细粒度
  * 轮询，把「发现分钟翻转」的滞后从平均 500ms 压到 CLOCK_TICK_FINE_MS 以内。 */
 #define CLOCK_TICK_NORMAL_MS    1000
 #define CLOCK_TICK_FINE_MS      20      /* 细粒度轮询周期，即秒沿检测精度 */
 #define CLOCK_TICK_FINE_FROM    58      /* 秒值 >= 此值时进入细粒度轮询 */
 
-static void clock_tick_reschedule(const RX8010SJ_Time *now)
+static void clock_tick_reschedule(const MCU_RTC_Time *now)
 {
     uint32_t delay_ms = (now && now->second >= CLOCK_TICK_FINE_FROM)
                         ? CLOCK_TICK_FINE_MS : CLOCK_TICK_NORMAL_MS;
@@ -989,8 +1204,8 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
         if (app_screen == APP_SCREEN_CLOCK &&
             ancs_pairing_success_refresh_pending)
         {
-            RX8010SJ_Time now;
-            if(ancs_pairing_success_refresh_pending && RX8010SJ_ReadTime(&now))
+            MCU_RTC_Time now;
+            if(ancs_pairing_success_refresh_pending && MCU_RTC_ReadTime(&now))
             {
                 clock_render(&now);
             }
@@ -998,7 +1213,7 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
             {
                 clock_render(&clock_time_last);
             }
-            else if(RX8010SJ_ReadTime(&now))
+            else if(MCU_RTC_ReadTime(&now))
             {
                 clock_render(&now);
             }
@@ -1024,7 +1239,7 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
 
         if(TimeSync_PopRequest(&req))
         {
-            if(req.type == TIME_SYNC_REQ_TIME && time_sync_session_active)
+            if(req.type == TIME_SYNC_REQ_TIME && TimeSync_IsWindowOpen())
             {
                 EPD_SetOverlayLock(1);
 
@@ -1032,12 +1247,12 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
                  * blocking and can take multiple seconds, which would make
                  * the received second value stale before it reaches the RTC. */
                 clock_print_time("[timesync] req ", &req.time);
-                uint8_t time_set_ok = RX8010SJ_SetTime(&req.time);
+                uint8_t time_set_ok = MCU_RTC_SetTime(&req.time);
                 {
                     /* 回读用于量化写入延迟：与 req 的秒差即手机侧推算到
                      * RTC 落地之间的残余滞后。 */
-                    RX8010SJ_Time verify;
-                    if(RX8010SJ_ReadTime(&verify))
+                    MCU_RTC_Time verify;
+                    if(MCU_RTC_ReadTime(&verify))
                     {
                         clock_print_time("[timesync] rtc ", &verify);
                     }
@@ -1052,7 +1267,6 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
                     clock_error_shown = 0;
                     time_sync_session_active = 0;
                     time_sync_status_visible = 1;
-                    TimeSync_SetWindowOpen(0);
                     EPD_Show_TimeSyncSuccess();
                     EPD_RequestFullRefreshOnce();
                     time_sync_schedule_restore(0);
@@ -1090,7 +1304,6 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
         else
         {
             time_sync_restore_to_waiting = 0;
-            TimeSync_SetWindowOpen(0);
             time_sync_session_active = 0;
             PRINT("[sync] restore -> clock\n");
             BUZZER_NotifyBeep();
@@ -1187,7 +1400,7 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
 
     if (events & CLOCK_TICK_EVT)
     {
-        RX8010SJ_Time now;
+        MCU_RTC_Time now;
 
         /* 鸣响期间推迟一切屏幕刷新：忙等待式刷新会推迟蜂鸣器 PWM 关断，
          * 把"滴"声拉长。时钟最迟在鸣响结束后的下一轮 tick 补刷。 */
@@ -1266,11 +1479,11 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
             msg_icon_shown = 1;
         }
 
-        if (!RX8010SJ_ReadTime(&now))
+        if (!MCU_RTC_ReadTime(&now))
         {
             if (app_screen == APP_SCREEN_CLOCK && !clock_error_shown)
             {
-                EPD_Show_Notification("Clock", "RX8010SJ", "RTC read fail");
+                EPD_Show_Notification("Clock", "RTC", "RTC read fail");
                 clock_error_shown = 1;
             }
             clock_tick_reschedule(NULL);
@@ -1471,6 +1684,7 @@ static void bt_ancs_notification_source_handler(struct bt_ancs_client *ancs_c,
         epd_pending.appid[0] = '\0';
         epd_pending.title[0] = '\0';
         epd_pending.message[0] = '\0';
+        attr_message_len = 0;
         /* 使用独立事件刷新图标；图标已显示时无需重复刷新。 */
         tmos_set_event(appTaskID, NOTIFICATION_ICON_EVT);
         tmos_set_event(appTaskID, EPD_REFRESH_EVT);
@@ -1521,7 +1735,9 @@ static void bt_ancs_data_source_handler(struct bt_ancs_client *ancs_c,
         } else if (response->attr.attr_id ==
             BT_ANCS_NOTIF_ATTR_ID_MESSAGE) {
             /* 等 message 到齐后再刷新，避免 title 先到就阻塞 BLE。 */
-            PRINT("  [EPD] message received, queue refresh\n");
+            attr_message_len = (uint8_t)response->attr.attr_len;
+            PRINT("  [EPD] message received (%u bytes), queue refresh\n",
+                  (unsigned int)attr_message_len);
             epd_queue_refresh();
         }
         break;
@@ -1705,7 +1921,15 @@ void button_changed(uint8_t keys, uint8_t pressed)
 
     if(pressed & HAL_KEY_SW_1){
         uint32_t current_time = get_current_time();
-        if(current_time - k_s.timestamp_key1 < 600){
+        if(app_screen == APP_SCREEN_NOTIFICATION_DETAIL){
+            /* PB6：上翻到更早的一条历史消息 */
+            if(notif_view_pos + 1 < notif_history_count){
+                notif_history_show((uint8_t)(notif_view_pos + 1));
+            }
+        } else if(notification_unread || notif_history_count > 0){
+            /* 时钟页：有未读或历史消息时直接打开详情 */
+            enter_notification_detail();
+        } else if(current_time - k_s.timestamp_key1 < 600){
             if (notif_attr_app_id_latest.attr_id ==
                     BT_ANCS_NOTIF_ATTR_ID_APP_IDENTIFIER &&
                 notif_attr_app_id_latest.attr_len != 0) {
@@ -1735,30 +1959,31 @@ void button_changed(uint8_t keys, uint8_t pressed)
         uint32_t current_time = get_current_time();
         if(current_time - k_s.timestamp_key2 > KEY_DEBOUNCE_MS){
             if(app_screen == APP_SCREEN_NOTIFICATION_DETAIL){
-                app_screen = APP_SCREEN_CLOCK;
-                notification_unread = notification_pending_during_detail ? 1 : 0;
-                notification_pending_during_detail = 0;
-                EPD_SetOverlayLock(0);
-                clock_force_refresh = 1;
-                if(clock_time_valid)
-                {
-                    clock_render(&clock_time_last);
-                }
-                else
-                {
-                    RX8010SJ_Time now;
-                    if(RX8010SJ_ReadTime(&now))
+                if(notif_view_pos > 0){
+                    /* PB12：下翻到更新的一条 */
+                    notif_history_show((uint8_t)(notif_view_pos - 1));
+                } else {
+                    /* 已是最新一条，再按下返回时钟页 */
+                    app_screen = APP_SCREEN_CLOCK;
+                    notification_unread = notification_pending_during_detail ? 1 : 0;
+                    notification_pending_during_detail = 0;
+                    EPD_SetOverlayLock(0);
+                    clock_force_refresh = 1;
+                    if(clock_time_valid)
                     {
-                        clock_render(&now);
+                        clock_render(&clock_time_last);
+                    }
+                    else
+                    {
+                        MCU_RTC_Time now;
+                        if(MCU_RTC_ReadTime(&now))
+                        {
+                            clock_render(&now);
+                        }
                     }
                 }
-            } else if(notification_unread) {
-                app_screen = APP_SCREEN_NOTIFICATION_DETAIL;
-                notification_pending_during_detail = 0;
-                EPD_SetOverlayLock(1);
-                EPD_Show_NotificationSilent((char *)epd_pending.appid,
-                                            (char *)epd_pending.title,
-                                            (char *)epd_pending.message);
+            } else if(notification_unread || notif_history_count > 0) {
+                enter_notification_detail();
             }
         }
 
@@ -1823,8 +2048,13 @@ int main(void)
 #endif
     SetSysClock(CLK_SOURCE_PLL_60MHz);
 #if(defined(HAL_SLEEP)) && (HAL_SLEEP == TRUE)
+    /* 停放所有引脚（输入上拉，避免悬空输入漏电）。蜂鸣器 PB4 必须排除：
+     * 内部上拉会把 AO3400 栅极拉高，而 PWM 尚未初始化，无源蜂鸣器绕组
+     * 直接通直流（仅几十欧），瞬间上百 mA 会把电池电压拉塌。 */
+    GPIOB_ResetBits(GPIO_Pin_4);
+    GPIOB_ModeCfg(GPIO_Pin_4, GPIO_ModeOut_PP_5mA);
     GPIOA_ModeCfg(GPIO_Pin_All, GPIO_ModeIN_PU);
-    GPIOB_ModeCfg(GPIO_Pin_All, GPIO_ModeIN_PU);
+    GPIOB_ModeCfg(GPIO_Pin_All & ~GPIO_Pin_4, GPIO_ModeIN_PU);
 #endif
 #ifdef DEBUG
     GPIOA_SetBits(bTXD1);
@@ -1844,15 +2074,15 @@ int main(void)
     settings_load();
 
     {
-        RX8010SJ_Time start_time;
+        MCU_RTC_Time start_time;
 
-        if(RX8010SJ_Begin(&start_time))
+        if(MCU_RTC_Begin(&start_time))
         {
             clock_time_last = start_time;
             clock_time_valid = 1;
             clock_force_refresh = 0;
             clock_error_shown = 0;
-            PRINT("RX8010SJ time %04d-%02d-%02d %02d:%02d:%02d\n",
+            PRINT("MCU RTC time %04d-%02d-%02d %02d:%02d:%02d\n",
                   start_time.year, start_time.month, start_time.day,
                   start_time.hour, start_time.minute, start_time.second);
         }
@@ -1860,7 +2090,7 @@ int main(void)
         {
             /* 不再在初始化阶段覆盖屏幕：随后进入的开机选择页会接管显示 */
             clock_error_shown = 1;
-            PRINT("RX8010SJ init fail\n");
+            PRINT("MCU RTC init fail\n");
         }
 
         /* 每次上电先停在时间设定选择页：手动设时，或选择蓝牙同步 */

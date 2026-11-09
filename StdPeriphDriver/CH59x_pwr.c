@@ -234,7 +234,6 @@ void PowerMonitor(FunctionalState s, VolM_LevelypeDef vl)
  *
  * @return  none
  */
-__HIGH_CODE
 void LowPower_Idle(void)
 {
     FLASH_ROM_SW_RESET();
@@ -255,7 +254,6 @@ void LowPower_Idle(void)
  *
  * @return  none
  */
-__HIGH_CODE
 void LowPower_Halt(void)
 {
     uint8_t x32Kpw, x32Mpw;
@@ -372,7 +370,6 @@ void LowPower_Sleep(uint16_t rm)
  *
  * @return  none
  */
-__HIGH_CODE
 void LowPower_Shutdown(uint16_t rm)
 {
     uint8_t x32Kpw, x32Mpw;

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#include "RX8010SJ.h"
+#include "MCU_RTC.h"
 
 #define EPD_MSG_LINE_LEN  40
 
@@ -45,8 +45,8 @@ typedef enum
 void EPD_Show_Init(void);
 void EPD_Show_Notification(const char *app_name, const char *title, const char *message);
 void EPD_Show_NotificationSilent(const char *app_name, const char *title, const char *message);
-void EPD_Show_Clock(const RX8010SJ_Time *time, uint8_t has_message);
-void EPD_Show_ClockPartial(const RX8010SJ_Time *time, uint8_t has_message);
+void EPD_Show_Clock(const MCU_RTC_Time *time, uint8_t has_message);
+void EPD_Show_ClockPartial(const MCU_RTC_Time *time, uint8_t has_message);
 void EPD_Show_TimeSyncWaiting(void);
 void EPD_Show_TimeSyncSyncing(void);
 void EPD_Show_TimeSyncSuccess(void);
@@ -61,7 +61,7 @@ void EPD_Show_BluetoothConnected(void);
 void EPD_Show_BootMenu(uint8_t bt_highlight, uint8_t force_redraw);
 /* field: epd_timeset_field_t；editing=1 表示正在编辑该字段（显示横杠），
  * editing=0 表示导航态（选中项反显高亮）。 */
-void EPD_Show_TimeSet(const RX8010SJ_Time *time, uint8_t field, uint8_t editing);
+void EPD_Show_TimeSet(const MCU_RTC_Time *time, uint8_t field, uint8_t editing);
 void EPD_Show_TimeSetFail(void);
 void EPD_TimeSet_Invalidate(void);
 void EPD_Show_SetMenu(uint8_t selection, uint8_t buzzer_on, uint8_t force_redraw);

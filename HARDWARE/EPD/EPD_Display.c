@@ -47,7 +47,7 @@ static uint8_t epd_time_set_drawn = 0;
 /* 上一帧绘制的字段/编辑态，用于只重画真正变化的区域 */
 static uint8_t epd_time_set_last_field = 0xFF;
 static uint8_t epd_time_set_last_editing = 0xFF;
-static RX8010SJ_Time epd_time_set_last_time;
+static MCU_RTC_Time epd_time_set_last_time;
 /* 设置页：当前已呈现的选中项，以及是否已整页绘制 */
 static uint8_t epd_set_menu_sel = 0;
 static uint8_t epd_set_menu_buzzer = 1;
@@ -177,6 +177,14 @@ static void epd_draw_text_clip(uint16_t x, uint16_t y, const char *str,
                 break;
             }
             tmp[out++] = (char)(*p++);
+        }
+        else if(*p >= 0xF0)
+        {
+            /* 4 字节 UTF-8（emoji）：字库不支持，整段跳过，不占宽度 */
+            p++;
+            if(*p) p++;
+            if(*p) p++;
+            if(*p) p++;
         }
         else if(*p >= 0xE0)
         {
@@ -310,6 +318,14 @@ static uint16_t epd_measure_utf8_width(const char *text)
         {
             width += Font16.Width;
             p++;
+        }
+        else if(*p >= 0xF0)
+        {
+            /* 4 字节 UTF-8（emoji）：字库不支持，跳过 */
+            p++;
+            if(*p) p++;
+            if(*p) p++;
+            if(*p) p++;
         }
         else if(*p >= 0xE0)
         {
@@ -915,7 +931,7 @@ static void epd_prepare_clock_base(uint8_t has_message)
     }
 }
 
-static void epd_show_clock_demo(const RX8010SJ_Time *time, uint8_t has_message,
+static void epd_show_clock_demo(const MCU_RTC_Time *time, uint8_t has_message,
                                 uint8_t force_full)
 {
     char hhmm[6];
@@ -1115,11 +1131,21 @@ static void epd_show_notification_page(const char *app_name, const char *title,
         char line[EPD_MSG_LINE_LEN];
         uint16_t line_width = 0;
         uint16_t out = 0;
+        uint16_t ellipsis_x = 0;
+        uint8_t  has_ellipsis = 0;
 
         while(*p && y < (EPD_UI_BODY_Y + EPD_UI_BODY_MAX_H - FONT_CN_H))
         {
             if(*p < 0x80)
             {
+                /* 结尾的 "..." 不用字库画：ASCII 句点只有 2 个像素，
+                 * 墨水屏上几乎看不见。记下位置，稍后画三颗实心方块。 */
+                if(*p == '.' && p[1] == '.' && p[2] == '.' && p[3] == '\0')
+                {
+                    has_ellipsis = 1;
+                    ellipsis_x = line_width;
+                    break;
+                }
                 if(line_width + EPD_font_body->Width > EPD_UI_TEXT_W)
                 {
                     line[out] = '\0';
@@ -1130,6 +1156,14 @@ static void epd_show_notification_page(const char *app_name, const char *title,
                 }
                 line[out++] = (char)(*p++);
                 line_width += EPD_font_body->Width;
+            }
+            else if(*p >= 0xF0)
+            {
+                /* 4 字节 UTF-8（emoji）：字库不支持，整段跳过 */
+                p++;
+                if(*p) p++;
+                if(*p) p++;
+                if(*p) p++;
             }
             else if(*p >= 0xE0)
             {
@@ -1166,6 +1200,27 @@ static void epd_show_notification_page(const char *app_name, const char *title,
             line[out] = '\0';
             FONT_CN_DrawString(EPD_UI_MARGIN, y, line, BLACK, 0);
         }
+
+        /* 三颗 4x4 实心方块表示省略，比字库里的句点醒目得多 */
+        PRINT("  [EPD] body ellip=%u x=%u y=%u\n",
+              (unsigned int)has_ellipsis, (unsigned int)ellipsis_x, (unsigned int)y);
+        if(has_ellipsis && y < (EPD_UI_BODY_Y + EPD_UI_BODY_MAX_H))
+        {
+            uint16_t ex = (uint16_t)(EPD_UI_MARGIN + ellipsis_x);
+            uint16_t ey = (uint16_t)(y + FONT_CN_H - 5);
+            uint8_t k;
+
+            if((uint16_t)(ex + 19) > EPD_UI_W)
+            {
+                ex = (uint16_t)(EPD_UI_W - 19);
+            }
+            for(k = 0; k < 3; k++)
+            {
+                uint16_t x0 = (uint16_t)(ex + k * 8);
+                Paint_DrawRectangle(x0, ey, (uint16_t)(x0 + 3), (uint16_t)(ey + 3),
+                                    BLACK, DRAW_FILL_FULL, DOT_PIXEL_1X1);
+            }
+        }
     }
 
     epd_refresh_frame((uint8_t)(epd_need_full || epd_refresh_count >= EPD_FULL_REFRESH_CNT),
@@ -1184,7 +1239,7 @@ void EPD_Show_NotificationSilent(const char *app_name, const char *title, const 
     epd_show_notification_page(app_name, title, message, 0);
 }
 
-void EPD_Show_Clock(const RX8010SJ_Time *time, uint8_t has_message)
+void EPD_Show_Clock(const MCU_RTC_Time *time, uint8_t has_message)
 {
     if(!time)
     {
@@ -1194,7 +1249,7 @@ void EPD_Show_Clock(const RX8010SJ_Time *time, uint8_t has_message)
     epd_show_clock_demo(time, has_message, 1);
 }
 
-void EPD_Show_ClockPartial(const RX8010SJ_Time *time, uint8_t has_message)
+void EPD_Show_ClockPartial(const MCU_RTC_Time *time, uint8_t has_message)
 {
     if(!time)
     {
@@ -1429,7 +1484,7 @@ static void epd_draw_scaled_substr(uint16_t line_x, uint16_t y, const char *text
  *   editing=1 且选中时间字段：该字段下方画粗横杠（编辑态）
  *   editing=0 且选中时间字段：该字段黑底白字反显（导航态高亮光标）
  * field 为 BACK/SAVE 时两行都按普通样式绘制。 */
-static void epd_time_set_draw_values(const RX8010SJ_Time *time, uint8_t field,
+static void epd_time_set_draw_values(const MCU_RTC_Time *time, uint8_t field,
                                      uint8_t editing)
 {
     uint16_t date_y = 42;
@@ -1538,14 +1593,14 @@ static void epd_time_set_draw_buttons(uint8_t sel)
 #define TS_WIN_Y   38
 #define TS_WIN_H   114
 
-static uint8_t time_set_value_equal(const RX8010SJ_Time *a, const RX8010SJ_Time *b)
+static uint8_t time_set_value_equal(const MCU_RTC_Time *a, const MCU_RTC_Time *b)
 {
     return (uint8_t)(a->year == b->year && a->month == b->month &&
                      a->day == b->day && a->hour == b->hour &&
                      a->minute == b->minute);
 }
 
-void EPD_Show_TimeSet(const RX8010SJ_Time *time, uint8_t field, uint8_t editing)
+void EPD_Show_TimeSet(const MCU_RTC_Time *time, uint8_t field, uint8_t editing)
 {
     uint8_t changed;
 
@@ -1629,7 +1684,8 @@ static void epd_set_menu_draw_row(uint8_t sel, uint8_t row, uint8_t buzzer_on)
     uint16_t row_text_y = (uint16_t)(row_y + (SET_MENU_ROW_H - FONT_CN_H) / 2);
     uint8_t active = (uint8_t)(row == sel);
     UWORD fg = active ? WHITE : BLACK;
-    char label[16];
+    /* 6 个汉字在 UTF-8 下是 18 字节，缓冲区必须留够，否则被 snprintf 截断 */
+    char label[32];
 
     Paint_DrawRectangle(BOOT_MENU_BOX_X0, row_y,
                         BOOT_MENU_BOX_X1, (uint16_t)(row_y + SET_MENU_ROW_H - 1),

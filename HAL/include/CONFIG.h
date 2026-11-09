@@ -79,9 +79,8 @@
 #define BLE_MAC                             FALSE
 #endif
 #ifndef DCDC_ENABLE
-/* 启用内部 DC-DC：硬件需在 VSW 与 VDCID 之间有 10uH 电感、VDCID 对地 4.7uF 电容。
- * 当前 PCB 未焊 DCDC 外围器件，保持关闭。 */
-#define DCDC_ENABLE                         FALSE
+/* 启用内部 DC-DC：硬件需在 VSW 与 VDCID 之间有 10uH 电感、VDCID 对地 4.7uF 电容。 */
+#define DCDC_ENABLE                         TRUE
 #endif
 #ifndef HAL_SLEEP
 #define HAL_SLEEP                           FALSE
@@ -126,7 +125,9 @@
 #define CLK_OSC32K                          1   // ���������ڴ��޸ģ������ڹ����������Ԥ�������޸ģ������������ɫ����ʹ���ⲿ32K
 #endif
 #ifndef BLE_MEMHEAP_SIZE
-#define BLE_MEMHEAP_SIZE                    (1024*5)
+/* 4.5K：开启 HAL_SLEEP 后 LowPower_Sleep 要占用约 0.6K RAM，
+ * 协议栈堆从 5K 下调补足。厂商建议最低 6K，本机已在低配区间。 */
+#define BLE_MEMHEAP_SIZE                    (1024*4 + 512)
 #endif
 #ifndef BLE_BUFF_MAX_LEN
 #define BLE_BUFF_MAX_LEN                    27

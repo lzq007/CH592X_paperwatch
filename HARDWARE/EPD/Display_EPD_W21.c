@@ -14,7 +14,11 @@ extern void HAL_KeyScanHook(void);
 void Epaper_READBUSY(void)
 {
   uint16_t spin = 0;
-  uint16_t guard = 0;
+  uint32_t start = RTC_GetCycle32k();
+  /* 面板卡住时主循环会被拖死，超过 BLE 监督超时（6 秒）就会断链，
+   * 表现为屏幕停住、新通知收不到、蓝牙断开。这里按时间封顶 4 秒：
+   * 宁可这一次刷新不完整（下次刷新会重新初始化面板），也不能拖断连接。 */
+  const uint32_t limit = 32768u * 4u;
 
   while(1)
   {	 //=1 BUSY
@@ -25,9 +29,7 @@ void Epaper_READBUSY(void)
      {
          spin = 0;
          HAL_KeyScanHook();
-         /* 面板异常时 BUSY 可能一直不释放。没有超时保护的话主循环会永久
-          * 阻塞，BLE 应用层不再响应，手机侧表现为连接被断开。 */
-         if(++guard >= 20000)
+         if((uint32_t)(RTC_GetCycle32k() - start) >= limit)
          {
              PRINT("  [EPD] busy timeout\n");
              break;
@@ -704,10 +706,10 @@ void EPD_HW_Init_180(void)
 // GUI initialization
 void EPD_HW_Init_GUI(void)
 {
-	EPD_W21_RST_0;  // Module reset   
-	delay_xms(10); //At least 10ms delay 
+	EPD_W21_RST_0;  // Module reset
+	delay_xms(20); //At least 10ms delay（深睡唤醒留足余量）
 	EPD_W21_RST_1;
-	delay_xms(10); //At least 10ms delay 
+	delay_xms(20); //At least 10ms delay
 	
 	Epaper_READBUSY();   
 	EPD_W21_WriteCMD(0x12);  //SWRESET

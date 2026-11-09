@@ -68,7 +68,7 @@ static uint8_t time_sync_is_late(void)
 }
 
 static void time_sync_queue_request(time_sync_request_type_t type,
-                                    const RX8010SJ_Time *time)
+                                    const MCU_RTC_Time *time)
 {
     timeSyncPending.type = type;
     if(time)
@@ -87,7 +87,7 @@ static uint8_t TimeSync_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pAttr,
                                     uint8_t *pValue, uint16_t len, uint16_t offset,
                                     uint8_t method)
 {
-    RX8010SJ_Time time;
+    MCU_RTC_Time time;
     uint16_t year;
     time_sync_request_type_t type;
 

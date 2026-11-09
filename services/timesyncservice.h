@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #include "CH59xBLE_LIB.h"
-#include "RX8010SJ.h"
+#include "MCU_RTC.h"
 
 #define TIME_SYNC_EVT                 0x0004
 
@@ -27,7 +27,7 @@ typedef enum
 typedef struct
 {
     time_sync_request_type_t type;
-    RX8010SJ_Time time;
+    MCU_RTC_Time time;
 } time_sync_request_t;
 
 void TimeSync_Init(tmosTaskID task_id);

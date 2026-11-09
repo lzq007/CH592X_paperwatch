@@ -15,10 +15,14 @@
 #include "ancs_client_internal.h"
 #include "ancs.h"
 #include "EPD_Display.h"
-#include "RX8010SJ.h"
+#include "MCU_RTC.h"
 
 /* 由 main.c 提供：当前界面是否应当允许手机连接（断开后据此恢复广播） */
 extern uint8_t App_BleAdvertisingWanted(void);
+/* 由 main.c 提供：蓝牙时间同步等待页/结果页是否正占据屏幕。
+ * 不能用 TimeSync_IsWindowOpen() 代替——窗口现在跟随连接开关，
+ * 断开瞬间就已经关闭，会让同步页被时钟页顶掉。 */
+extern uint8_t App_TimeSyncUiActive(void);
 
 /*********************************************************************
  * MACROS
@@ -558,7 +562,11 @@ uint16_t ANCS_ProcessEvent(uint8_t task_id, uint16_t events)
             pending_pairing_success_valid = 0;
             EPD_Show_BluetoothConnected();
             /* 同步等待页还没结束时不要把屏幕交还给时钟页 */
-            if(!TimeSync_IsWindowOpen())
+            if(App_TimeSyncUiActive())
+            {
+                EPD_SetOverlayLock(1);
+            }
+            else
             {
                 EPD_SetOverlayLock(0);
             }
@@ -731,6 +739,9 @@ static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
         ancs_write_pending = ANCS_WRITE_NONE;
         atomic_set_bit(&ancs_c.state, ANCS_BT_CONNECTED);
         ancs_ble_connected = 1;
+        /* 连接期间允许写入时间：小程序可能在时钟页直接连接后同步，
+         * 不一定先进入设备的「蓝牙时间同步」页。窗口在断开时关闭。 */
+        TimeSync_SetWindowOpen(1);
         EPD_UpdateClockBluetoothIcon(1);
 
         // Ask the phone to move into an authenticated/bonded session early.
@@ -764,6 +775,7 @@ static void Peripheral_LinkTerminated(gapRoleEvent_t *pEvent)
     {
         pending_passcode_valid = 0;
         ancs_ble_connected = 0;
+        TimeSync_SetWindowOpen(0);
         EPD_UpdateClockBluetoothIcon(0);
         ancs_write_pending = ANCS_WRITE_NONE;
         tmos_stop_task(ancs_taskid, PAIRING_TRIGGER_EVT);
@@ -826,7 +838,11 @@ static void AncsStateNotificationCB(gapRole_States_t newState, gapRoleEvent_t *p
                 EPD_UpdateClockBluetoothIcon(0);
                 /* 仍在蓝牙同步等待页时保持覆盖层：一旦解锁，下一次时钟 tick
                  * 会把等待页刷成时钟主页，看起来像"连接失败直接跳回主页"。 */
-                if(!TimeSync_IsWindowOpen())
+                if(App_TimeSyncUiActive())
+                {
+                    EPD_SetOverlayLock(1);
+                }
+                else
                 {
                     EPD_SetOverlayLock(0);
                 }
@@ -875,7 +891,11 @@ static void AncsStateNotificationCB(gapRole_States_t newState, gapRoleEvent_t *p
                 ancs_ble_connected = 0;
                 EPD_UpdateClockBluetoothIcon(0);
                 /* 同 GAPROLE_ADVERTISING 分支：同步等待页保持屏幕，时钟页恢复广播 */
-                if(!TimeSync_IsWindowOpen())
+                if(App_TimeSyncUiActive())
+                {
+                    EPD_SetOverlayLock(1);
+                }
+                else
                 {
                     EPD_SetOverlayLock(0);
                 }
@@ -951,7 +971,11 @@ static void AncsPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
             pending_pairing_success_valid = 0;
             ancs_pairing_success_refresh_pending = 0;
             /* 同步等待页仍占屏时不解锁，避免配对失败后立刻跳回时钟主页 */
-            if(!TimeSync_IsWindowOpen())
+            if(App_TimeSyncUiActive())
+            {
+                EPD_SetOverlayLock(1);
+            }
+            else
             {
                 EPD_SetOverlayLock(0);
             }
@@ -962,7 +986,11 @@ static void AncsPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
     {
         if(status == SUCCESS)
         {
-            if(!TimeSync_IsWindowOpen())
+            if(App_TimeSyncUiActive())
+            {
+                EPD_SetOverlayLock(1);
+            }
+            else
             {
                 EPD_SetOverlayLock(0);
             }
@@ -974,7 +1002,11 @@ static void AncsPairStateCB(uint16_t connHandle, uint8_t state, uint8_t status)
     {
         if(status == SUCCESS)
         {
-            if(!TimeSync_IsWindowOpen())
+            if(App_TimeSyncUiActive())
+            {
+                EPD_SetOverlayLock(1);
+            }
+            else
             {
                 EPD_SetOverlayLock(0);
             }

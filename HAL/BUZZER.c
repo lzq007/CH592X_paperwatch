@@ -307,6 +307,13 @@ uint8_t BUZZER_IsBeeping(void)
     return buzzerActive;
 }
 
+/* 通知音与按键音都要靠 60MHz 下的 PWM 发声。睡眠会停掉 PLL/PCLK，
+ * PWM 随之停摆并让音调变成断续的咔哒声，所以发声期间必须阻止睡眠。 */
+uint8_t BUZZER_IsActive(void)
+{
+    return (uint8_t)((buzzerActive || buzzerKeyActive) ? 1 : 0);
+}
+
 void BUZZER_SetEnabled(uint8_t enabled)
 {
     buzzerEnabled = enabled ? 1 : 0;

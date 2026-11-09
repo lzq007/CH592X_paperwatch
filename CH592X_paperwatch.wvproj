@@ -136,6 +136,7 @@
 							"DEBUG=1",
 							"CLK_OSC32K=0",
 							"HAL_KEY=1",
+							"HAL_SLEEP=1",
 							"CONFIG_RISCV"
 						],
 						"undefined_symbols": []

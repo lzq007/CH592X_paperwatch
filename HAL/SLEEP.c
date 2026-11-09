@@ -29,6 +29,14 @@ uint32_t CH59x_LowPower(uint32_t time)
     volatile uint32_t i;
     uint32_t time_sleep, time_curr;
     unsigned long irq_status;
+
+    /* 蜂鸣器靠 PWM 发声，睡眠会停掉 PLL/PCLK，PWM 随之停摆：
+     * 通知音由 TMOS 定时驱动，睡下去听到的就是断续的咔哒声。
+     * 发声期间直接放弃睡眠，最坏多耗几百毫秒的满速电流。 */
+    if(BUZZER_IsActive())
+    {
+        return 2;
+    }
     
     // 提前唤醒
     if (time <= WAKE_UP_RTC_MAX_TIME) {
