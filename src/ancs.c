@@ -394,6 +394,7 @@ void peripheral_ancs_client_init(void)
     DevInfo_AddService();
     {
         bStatus_t ts_err = TimeSync_AddService();
+        (void)ts_err;
         PRINT("TimeSync service add: %d\n", ts_err);
     }
 
@@ -515,6 +516,7 @@ uint16_t ANCS_ProcessEvent(uint8_t task_id, uint16_t events)
         if(ancs_conn_list.connHandle != GAP_CONNHANDLE_INIT)
         {
             bStatus_t secReq = GAPBondMgr_PeriSecurityReq(ancs_conn_list.connHandle);
+            (void)secReq;
             PRINT("Security request:%02X\n", secReq);
         }
         return (events ^ PAIRING_TRIGGER_EVT);
@@ -523,8 +525,10 @@ uint16_t ANCS_ProcessEvent(uint8_t task_id, uint16_t events)
     if(events & START_PHY_UPDATE_EVT)
     {
         // start phy update
-        PRINT("PHY Update %x...\n", GAPRole_UpdatePHY(ancs_conn_list.connHandle, 0, 
-                    GAP_PHY_BIT_LE_2M, GAP_PHY_BIT_LE_2M, 0));
+        bStatus_t phyStatus = GAPRole_UpdatePHY(ancs_conn_list.connHandle, 0,
+                    GAP_PHY_BIT_LE_2M, GAP_PHY_BIT_LE_2M, 0);
+        (void)phyStatus;
+        PRINT("PHY Update %x...\n", phyStatus);
 
         return (events ^ START_PHY_UPDATE_EVT);
     }
@@ -1047,8 +1051,11 @@ static void AncsPasscodeCB(uint8_t *deviceAddr, uint16_t connectionHandle,
 #endif
     }
     // Send passcode response
-    PRINT("Passcode response:%d\n",
-          GAPBondMgr_PasscodeRsp(connectionHandle, SUCCESS, passcode));
+    {
+        bStatus_t rspStatus = GAPBondMgr_PasscodeRsp(connectionHandle, SUCCESS, passcode);
+        (void)rspStatus;
+        PRINT("Passcode response:%d\n", rspStatus);
+    }
 
     /* Let the SMP exchange finish before starting the blocking EPD refresh. */
     if(uiOutputs != 0)

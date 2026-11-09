@@ -133,7 +133,6 @@
 						"do_not_search_system_directories": false,
 						"preprocess_only": false,
 						"defined_symbols": [
-							"DEBUG=1",
 							"CLK_OSC32K=0",
 							"HAL_KEY=1",
 							"HAL_SLEEP=1",

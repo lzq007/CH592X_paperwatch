@@ -72,6 +72,9 @@ static uint8_t attr_message_len;
 /* static uint8_t attr_negaction[ATTR_DATA_SIZE]; */
 static uint8_t attr_disp_name[ATTR_DATA_SIZE];
 
+/* 以下字符串表只在 PRINT 里用到，关闭 DEBUG 后 PRINT 变成空宏，
+ * 这些表就没有引用，一并排除以免白占 FLASH。 */
+#ifdef DEBUG
 /* String literals for the iOS notification categories.
  * Used then printing to UART.
  */
@@ -112,6 +115,7 @@ static const char *lit_attrid[BT_ANCS_NOTIF_ATTR_COUNT] = {
 };
 
 static const char *lit_appid[BT_ANCS_APP_ATTR_COUNT] = { "Display Name" };
+#endif
 
 /* EPD work is deferred to a TMOS task so BLE callbacks stay short. */
 #define EPD_REFRESH_EVT         0x0001
@@ -1103,6 +1107,7 @@ static void epd_queue_refresh(void)
         uint16_t mlen = (uint16_t)strlen((char *)epd_pending.message);
         const uint8_t *t = &epd_pending.message[(mlen >= 4) ? (mlen - 4) : 0];
 
+        (void)t;
         PRINT("  [EPD] msg raw=%u len=%u tail=%02X,%02X,%02X,%02X\n",
               (unsigned int)attr_message_len, (unsigned int)mlen,
               t[0], t[1], t[2], t[3]);
@@ -1512,10 +1517,14 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
         {
             /* 量化阻塞式刷屏耗时：局刷约 800ms，面板在波形结束后才呈现新画面，
              * 这是细粒度轮询之外剩余的显示延迟。 */
+#ifdef DEBUG
             uint32_t render_start = get_current_time();
+#endif
             clock_render(&now);
+#ifdef DEBUG
             PRINT("[tick] render %ums\n",
                   (unsigned int)(get_current_time() - render_start));
+#endif
 
             if (ancs_pairing_success_refresh_pending)
             {
@@ -1694,6 +1703,7 @@ static void bt_ancs_notification_source_handler(struct bt_ancs_client *ancs_c,
         {
             int aerr = bt_ancs_request_attrs(ancs_c, &notification_latest,
                                              bt_ancs_write_response_handler);
+            (void)aerr;
             PRINT("  [EPD] req_attrs err=%d\n", aerr);
         }
     }
