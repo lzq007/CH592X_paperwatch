@@ -51,6 +51,9 @@ static MCU_RTC_Time epd_time_set_last_time;
 /* 设置页：当前已呈现的选中项，以及是否已整页绘制 */
 static uint8_t epd_set_menu_sel = 0;
 static uint8_t epd_set_menu_buzzer = 1;
+/* 「全刷间隔」项：当前要显示的分钟数，以及上一帧已画出的值（0=尚未绘制） */
+static uint8_t epd_set_menu_refresh_min = 30;
+static uint8_t epd_set_menu_refresh = 0;
 static uint8_t epd_set_menu_drawn = 0;
 
 static sFONT *EPD_font_app   = &Font16;
@@ -122,17 +125,17 @@ static sFONT *EPD_font_body  = &Font16;
 #define BOOT_MENU_WIN_Y      26
 #define BOOT_MENU_WIN_H      104
 
-/* 设置页三个选项的行高/间距（比开机页更紧，容纳三行） */
-#define SET_MENU_ROW_H       34
-#define SET_MENU_ROW_GAP     6
+/* 设置页五个选项的行高/间距（行高继续收紧，容纳五行） */
+#define SET_MENU_ROW_H       26
+#define SET_MENU_ROW_GAP     3
 #define SET_MENU_ROW0_Y      28
-#define SET_MENU_NUM_ROWS    3
-/* 高亮切换的窗口局刷范围：像素 16~175、行 24~143
- * 三行按钮实际覆盖 28..141，留 2px 余量避免边缘残影 */
+#define SET_MENU_NUM_ROWS    5
+/* 高亮切换的窗口局刷范围：像素 16~175、行 24~171
+ * 五行按钮实际覆盖 28..169，留 2px 余量避免边缘残影 */
 #define SET_MENU_WIN_X       2
 #define SET_MENU_WIN_W       20
 #define SET_MENU_WIN_Y       24
-#define SET_MENU_WIN_H       120
+#define SET_MENU_WIN_H       148
 
 /* 设时页底部「返回 / 保存」按钮：分别贴左下角与右下角 */
 #define TIME_SET_BTN_W       58
@@ -898,6 +901,17 @@ static void epd_refresh_frame(uint8_t force_full, uint8_t notify_buzzer)
     }
 }
 
+/* 上一帧"除时间以外的内容"签名（日期、星期、蓝牙图标、消息图标）。
+ * 这些都保持不变时说明只有分钟数字变了，只需刷新时间行窗口，
+ * 不必整帧局刷——整帧要写 8448 字节，面板还要跑满 176 行波形。 */
+static uint16_t epd_clock_sig;
+static uint16_t epd_clock_sig_last;
+static uint8_t epd_clock_sig_valid;
+/* 上一帧画的是不是时钟页。窗口局刷只在"上一帧确实是时钟页"时才敢用：
+ * 从设置页/设时页返回时，屏幕其余部分还是旧页面的内容，
+ * 只刷时间行会把它们留在屏幕上。 */
+static uint8_t epd_clock_base_drawn;
+
 static void epd_refresh_clock_frame(uint8_t force_full)
 {
     if(force_full)
@@ -934,6 +948,59 @@ static void epd_prepare_clock_base(uint8_t has_message)
     }
 }
 
+/* 电池电压 → 电量百分比。锂电池静置电压与容量的对应关系是非线性的，
+ * 中间那段（3.7~3.9V）很平，用表格插值比线性换算准确得多。 */
+static uint8_t epd_battery_percent(uint16_t mv)
+{
+    static const uint16_t volts[] = {4200, 4100, 4000, 3920, 3850, 3800,
+                                     3750, 3700, 3600, 3450, 3300, 3000};
+    static const uint8_t  pcts[]  = { 100,   90,   80,   70,   60,   50,
+                                       40,   30,   20,   10,    5,    0};
+    uint8_t i;
+
+    /* 顶部留一点容差：满电时读数常在 4.19~4.20V 之间跳，
+     * 不留余量就会一直卡在 99%，看起来像充不满。 */
+    if(mv >= 4150)
+    {
+        return 100;
+    }
+
+    for(i = 1; i < (uint8_t)(sizeof(volts) / sizeof(volts[0])); i++)
+    {
+        if(mv >= volts[i])
+        {
+            uint16_t dv = (uint16_t)(volts[i - 1] - volts[i]);
+            uint8_t  dp = (uint8_t)(pcts[i - 1] - pcts[i]);
+
+            return (uint8_t)(pcts[i] + (uint16_t)(mv - volts[i]) * dp / dv);
+        }
+    }
+
+    return 0;
+}
+
+/* 电池图标：22×12 外框 + 右侧正极头，内部按百分比从左填黑。
+ * 注意 Paint_DrawRectangle 的填充分支循环是 Ypoint < Yend（不含末行），
+ * 描边分支却是含末行的，所以填充时 Yend 要多给 1。 */
+static void epd_draw_battery_icon(uint16_t x, uint16_t y, uint8_t percent)
+{
+    uint16_t inner_w = 18;   /* 外框内宽（x+2 .. x+19） */
+    uint16_t fill_w = (uint16_t)(inner_w * percent / 100);
+
+    Paint_DrawRectangle(x, y, (uint16_t)(x + 21), (uint16_t)(y + 11),
+                        BLACK, DRAW_FILL_EMPTY, DOT_PIXEL_1X1);
+    Paint_DrawRectangle((uint16_t)(x + 22), (uint16_t)(y + 3),
+                        (uint16_t)(x + 23), (uint16_t)(y + 9),
+                        BLACK, DRAW_FILL_FULL, DOT_PIXEL_1X1);
+
+    if(fill_w > 0)
+    {
+        Paint_DrawRectangle((uint16_t)(x + 2), (uint16_t)(y + 2),
+                            (uint16_t)(x + 2 + fill_w - 1), (uint16_t)(y + 10),
+                            BLACK, DRAW_FILL_FULL, DOT_PIXEL_1X1);
+    }
+}
+
 static void epd_show_clock_demo(const MCU_RTC_Time *time, uint8_t has_message,
                                 uint8_t force_full)
 {
@@ -945,6 +1012,9 @@ static void epd_show_clock_demo(const MCU_RTC_Time *time, uint8_t has_message,
     uint16_t date_y;
     uint16_t week_y;
     uint16_t clock_y;
+    uint16_t vbat_mv;
+    uint8_t vbat_pct;
+    char vbuf[10];
     uint8_t epd_needs_full;
     static const char *weekday_utf8[] = {
         "日", "一", "二", "三", "四", "五", "六"
@@ -982,15 +1052,53 @@ static void epd_show_clock_demo(const MCU_RTC_Time *time, uint8_t has_message,
     epd_draw_scaled_string_centered(clock_y, hhmm, EPD_CLOCK_FONT,
                                     EPD_CLOCK_SCALE, BLACK);
 
+    /* 左上角电池图标 + 百分比：每分钟时钟刷新时一并更新 */
+    vbat_mv = HAL_GetBatteryMillivolts();
+    if(vbat_mv >= 1000 && vbat_mv < 6000)
+    {
+        vbat_pct = epd_battery_percent(vbat_mv);
+        snprintf(vbuf, sizeof(vbuf), "%u%%", (unsigned int)vbat_pct);
+    }
+    else
+    {
+        vbat_pct = 0xFF;   /* 读数异常：空图标 + "--%" */
+        snprintf(vbuf, sizeof(vbuf), "--%%");
+    }
+    epd_draw_battery_icon(4, 2, (vbat_pct == 0xFF) ? 0 : vbat_pct);
+    Paint_DrawString_EN(32, 2, vbuf, &Font12, WHITE, BLACK);
+
+    /* 计算本帧"除时间外"的签名，供下面判断能否只刷时间窗口 */
+    {
+        const char *p;
+        uint16_t sig = 0x1234u;
+
+        for(p = date_utf8; *p; p++)
+        {
+            sig = (uint16_t)(sig * 31u + (uint8_t)*p);
+        }
+        for(p = week_utf8; *p; p++)
+        {
+            sig = (uint16_t)(sig * 31u + (uint8_t)*p);
+        }
+        sig ^= (uint16_t)(epd_bt_icon_target ? 0x00A5u : 0u);
+        sig ^= (uint16_t)(has_message ? 0x005Au : 0u);
+        /* 电量在左上角、不在时间窗口里：百分比变了必须走整帧刷新。
+         * 用百分比而不是毫伏，避免电压抖动导致每分钟都整帧刷。 */
+        sig ^= vbat_pct;
+        epd_clock_sig = sig;
+    }
+
     /* 本帧是否本应走全刷。
      * 蓝牙连接期间一律局刷：全刷要死等面板波形 3-5 秒，这段时间 TMOS 完全
      * 停摆，会顶到 6 秒的监督超时把链路拖断（同步成功后从状态页切回时钟页
      * 正好落在这个窗口里）。显式全刷请求不清除，留到断开后由下一次时钟刷新
      * 补上，残影最终会被清掉。 */
-    epd_needs_full = (uint8_t)(epd_can_full_refresh() &&
-                               (force_full || epd_need_full ||
-                                epd_force_full_refresh_once ||
-                                epd_refresh_count >= EPD_CLOCK_REFRESH_CNT));
+    /* 显式请求（校时成功、30 分钟定时全刷）不受"连接期间不全刷"的限制；
+     * 自动的周期全刷仍只在未连接时进行，避免频繁长阻塞影响连接。 */
+    epd_needs_full = (uint8_t)(epd_force_full_refresh_once ||
+                               (epd_can_full_refresh() &&
+                                (force_full || epd_need_full ||
+                                 epd_refresh_count >= EPD_CLOCK_REFRESH_CNT)));
 
     /* 移除蓝牙图标必须走局刷：全刷波形会把当前屏幕（含旧图标）当作新基准写入
      * 0x26，之后差分局刷再无法擦除图标。若本应全刷则推迟一帧补上，避免残影累积。 */
@@ -1011,6 +1119,30 @@ static void epd_show_clock_demo(const MCU_RTC_Time *time, uint8_t has_message,
         epd_refresh_clock_frame(1);
         epd_force_full_refresh_once = 0;
     }
+    else if(epd_clock_base_drawn &&
+            epd_clock_sig_valid && epd_clock_sig == epd_clock_sig_last)
+    {
+        /* 只有分钟数字变了：只刷新时间行所在的窗口。
+         * 时间串居中绘制，宽度 = 字符数 × 字宽 × 放大倍数，
+         * 窗口按字节列对齐（面板 RAM 的 X 以 8 像素为一格）。 */
+        uint16_t text_w = (uint16_t)(strlen(hhmm) * EPD_CLOCK_FONT->Width * EPD_CLOCK_SCALE);
+        uint16_t text_x = (text_w >= Paint.Width) ? 0 : (uint16_t)((Paint.Width - text_w) / 2);
+        uint16_t win_x0 = (uint16_t)(text_x / 8);
+        uint16_t win_x1 = (uint16_t)((text_x + text_w - 1) / 8);
+        uint16_t win_y0 = (clock_y >= 2) ? (uint16_t)(clock_y - 2) : 0;
+        uint16_t win_y1 = (uint16_t)(clock_y +
+                                     EPD_CLOCK_FONT->Height * EPD_CLOCK_SCALE + 1);
+
+        if(win_y1 >= Paint.Height)
+        {
+            win_y1 = (uint16_t)(Paint.Height - 1);
+        }
+
+        EPD_PartRefresh_Window(win_x0, win_y0, EPD_Image, EPD_Image_prev,
+                               (unsigned int)(win_x1 - win_x0 + 1),
+                               (unsigned int)(win_y1 - win_y0 + 1));
+        epd_refresh_clock_frame(0);
+    }
     else
     {
         EPD_Display_FastSync(EPD_Image, EPD_Image_prev);
@@ -1020,12 +1152,16 @@ static void epd_show_clock_demo(const MCU_RTC_Time *time, uint8_t has_message,
     /* 波形结束后让面板进深度睡眠，屏幕内容保持不变 */
     EPD_DeepSleep();
 
+    epd_clock_sig_last = epd_clock_sig;
+    epd_clock_sig_valid = 1;
+    epd_clock_base_drawn = 1;
     epd_bt_icon_rendered = epd_bt_icon_target;
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
 }
 
 static void epd_show_sync_status_page(const char *text)
 {
+    epd_clock_base_drawn = 0;
     uint16_t y;
 
     BUZZER_Stop();
@@ -1045,6 +1181,7 @@ static void epd_show_sync_status_page(const char *text)
  * 广播名带 MAC 后缀，同固件的多台设备同屏时也能确认手机该连哪一台。 */
 static void epd_show_sync_waiting_page(const char *text)
 {
+    epd_clock_base_drawn = 0;
     const char *dev_name;
 
     BUZZER_Stop();
@@ -1099,6 +1236,7 @@ uint8_t EPD_IsOverlayLocked(void)
 static void epd_show_notification_page(const char *app_name, const char *title,
                                        const char *message, uint8_t notify_buzzer)
 {
+    epd_clock_base_drawn = 0;
     uint16_t y;
 
     Paint_NewImage(EPD_Image, EPD_WIDTH, EPD_HEIGHT, EPD_UI_ROTATE, WHITE);
@@ -1264,6 +1402,7 @@ void EPD_Show_ClockPartial(const MCU_RTC_Time *time, uint8_t has_message)
 
 void EPD_Show_Passcode(uint32_t passcode)
 {
+    epd_clock_base_drawn = 0;
     char code[8];
 
     BUZZER_Stop();
@@ -1359,6 +1498,7 @@ static void epd_boot_menu_draw_row(uint8_t bt_highlight, uint8_t row)
  * force_redraw=1 用于页面被其它覆盖层（配对码、连接成功）盖住后整页恢复。 */
 void EPD_Show_BootMenu(uint8_t bt_highlight, uint8_t force_redraw)
 {
+    epd_clock_base_drawn = 0;
     uint8_t highlight = bt_highlight ? 1 : 0;
     uint8_t row;
 
@@ -1606,6 +1746,7 @@ static uint8_t time_set_value_equal(const MCU_RTC_Time *a, const MCU_RTC_Time *b
 
 void EPD_Show_TimeSet(const MCU_RTC_Time *time, uint8_t field, uint8_t editing)
 {
+    epd_clock_base_drawn = 0;
     uint8_t changed;
 
     if(!time)
@@ -1705,6 +1846,21 @@ static void epd_set_menu_draw_row(uint8_t sel, uint8_t row, uint8_t buzzer_on)
         return;
     }
 
+    if(row == EPD_SET_REFRESH)
+    {
+        snprintf(label, sizeof(label), "全刷间隔 %u分钟",
+                 (unsigned int)epd_set_menu_refresh_min);
+        epd_draw_centered_utf8(row_text_y, label, fg);
+        return;
+    }
+
+    if(row == EPD_SET_BATCAL)
+    {
+        snprintf(label, sizeof(label), "电池校准");
+        epd_draw_centered_utf8(row_text_y, label, fg);
+        return;
+    }
+
     snprintf(label, sizeof(label), "%s",
              (row == EPD_SET_TIME) ? "手动设定时间" : "返回");
     epd_draw_centered_utf8(row_text_y, label, fg);
@@ -1715,6 +1871,7 @@ static void epd_set_menu_draw_row(uint8_t sel, uint8_t row, uint8_t buzzer_on)
  * 只重刷三个选项覆盖的窗口区域。 */
 void EPD_Show_SetMenu(uint8_t selection, uint8_t buzzer_on, uint8_t force_redraw)
 {
+    epd_clock_base_drawn = 0;
     uint8_t sel = (selection < SET_MENU_NUM_ROWS) ? selection : 0;
     uint8_t row;
 
@@ -1737,12 +1894,14 @@ void EPD_Show_SetMenu(uint8_t selection, uint8_t buzzer_on, uint8_t force_redraw
         epd_set_menu_drawn = 1;
         epd_set_menu_sel = sel;
         epd_set_menu_buzzer = buzzer_on ? 1 : 0;
+        epd_set_menu_refresh = epd_set_menu_refresh_min;
         epd_refresh_frame(1, 0);
         return;
     }
 
     if(sel == epd_set_menu_sel &&
-       (buzzer_on ? 1 : 0) == epd_set_menu_buzzer)
+       (buzzer_on ? 1 : 0) == epd_set_menu_buzzer &&
+       epd_set_menu_refresh_min == epd_set_menu_refresh)
     {
         return;
     }
@@ -1766,7 +1925,47 @@ void EPD_Show_SetMenu(uint8_t selection, uint8_t buzzer_on, uint8_t force_redraw
     tmos_memcpy(EPD_Image_prev, EPD_Image, sizeof(EPD_Image));
     epd_set_menu_sel = sel;
     epd_set_menu_buzzer = buzzer_on ? 1 : 0;
+    epd_set_menu_refresh = epd_set_menu_refresh_min;
     epd_refresh_count++;
+}
+
+/* 设置页「全刷间隔」显示值：main 在读设置和切换选项时同步过来 */
+void EPD_SetMenu_SetRefreshMinutes(uint8_t minutes)
+{
+    epd_set_menu_refresh_min = minutes;
+}
+
+/* 电池校准确认框：模态页，_是_ / _否_ 两个按钮，键1/2 切换，键3 确认 */
+void EPD_Show_ConfirmBatCal(uint8_t yes_selected)
+{
+    uint8_t sel = yes_selected ? 1 : 0;
+    uint8_t i;
+
+    BUZZER_Stop();
+    epd_overlay_lock = 1;
+    epd_clock_base_drawn = 0;   /* 当前显示的不是时钟页 */
+
+    Paint_NewImage(EPD_Image, EPD_WIDTH, EPD_HEIGHT, EPD_UI_ROTATE, WHITE);
+    Paint_SelectImage(EPD_Image);
+    Paint_Clear(WHITE);
+
+    epd_draw_centered_utf8(20, "电池校准", BLACK);
+    epd_draw_centered_utf8(52, "确认校准为满电？", BLACK);
+
+    for(i = 0; i < 2; i++)
+    {
+        uint16_t bx = (i == 0) ? 28 : 108;
+        uint8_t active = (uint8_t)(i == sel);
+        UWORD fg = active ? WHITE : BLACK;
+
+        Paint_DrawRectangle(bx, 96, (uint16_t)(bx + 55), (uint16_t)(123),
+                            BLACK, active ? DRAW_FILL_FULL : DRAW_FILL_EMPTY,
+                            DOT_PIXEL_1X1);
+        epd_draw_centered_utf8_rect(bx, (uint16_t)(bx + 55), 102,
+                                    (i == 0) ? "是" : "否", fg);
+    }
+
+    epd_refresh_frame(1, 0);
 }
 
 /* 离开设置页后调用：下次进入整页重绘，避免上一页内容残留 */

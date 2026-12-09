@@ -325,4 +325,101 @@ uint16_t HAL_GetInterTempValue(void)
     return (adc_data);
 }
 
+/*******************************************************************************
+ * @fn      HAL_GetBatteryRaw
+ *
+ * @brief   Read the raw ADC count of the internal VBAT channel.
+ *
+ * @return  ADC counts; the previous ADC configuration is restored afterwards
+ *******************************************************************************/
+uint16_t HAL_GetBatteryRaw(void)
+{
+    uint8_t  channel = R8_ADC_CHANNEL;
+    uint8_t  config = R8_ADC_CFG;
+    uint8_t  tkey_cfg = R8_TKEY_CFG;
+    uint32_t sum = 0;
+    uint8_t  i;
+
+    ADC_InterBATSampInit();
+    /* 这条内部通道噪声不小，单次采样误差可达十几 counts，连采 8 次取平均 */
+    for(i = 0; i < 8; i++)
+    {
+        ADC_StartUp();
+        while(R8_ADC_CONVERT & RB_ADC_START);
+        sum += R16_ADC_DATA;
+    }
+
+    R8_ADC_CHANNEL = channel;
+    R8_ADC_CFG = config;
+    R8_TKEY_CFG = tkey_cfg;
+
+    return (uint16_t)(sum / 8);
+}
+
+/* VBAT 通道有较大的零点偏置，且斜率在中段会变（三点实测）：
+ *   4.2V → 3389，3.5V → 3093，3.0V → 2845
+ * 所以用分段线性，比单条直线准确得多。 */
+#define VBAT_RAW_FULL    3389   /* 4.2V */
+#define VBAT_RAW_MID     3093   /* 3.5V */
+#define VBAT_RAW_EMPTY   2845   /* 3.0V */
+
+static uint16_t bat_raw_full  = VBAT_RAW_FULL;
+static uint16_t bat_raw_mid   = VBAT_RAW_MID;
+static uint16_t bat_raw_empty = VBAT_RAW_EMPTY;
+
+/*******************************************************************************
+ * @fn      HAL_SetBatteryCalibration
+ *
+ * @brief   Set the raw count that represents 4.2V (full battery). 校准点变化时
+ *          整条曲线按同样的偏移平移，保持实测出来的分段斜率不变。
+ *
+ * @param   adc_full - raw ADC count to treat as 4.2V; out-of-range values are ignored
+ *******************************************************************************/
+void HAL_SetBatteryCalibration(uint16_t adc_full)
+{
+    if(adc_full >= 1000 && adc_full < 4096)
+    {
+        int32_t delta = (int32_t)adc_full - (int32_t)VBAT_RAW_FULL;
+
+        bat_raw_full  = adc_full;
+        bat_raw_mid   = (uint16_t)((int32_t)VBAT_RAW_MID + delta);
+        bat_raw_empty = (uint16_t)((int32_t)VBAT_RAW_EMPTY + delta);
+    }
+}
+
+/*******************************************************************************
+ * @fn      HAL_GetBatteryMillivolts
+ *
+ * @brief   Read the battery voltage in millivolts via the ADC internal VBAT channel.
+ *
+ * @return  Battery voltage in mV
+ *******************************************************************************/
+uint16_t HAL_GetBatteryMillivolts(void)
+{
+    uint16_t adc_data = HAL_GetBatteryRaw();
+    int32_t mv;
+
+    if(adc_data >= bat_raw_mid)
+    {
+        /* 3.5V ~ 4.2V：296 计数对应 700mV */
+        mv = 3500 + ((int32_t)adc_data - (int32_t)bat_raw_mid) * 700 / 296;
+    }
+    else
+    {
+        /* 3.0V ~ 3.5V：248 计数对应 500mV */
+        mv = 3000 + ((int32_t)adc_data - (int32_t)bat_raw_empty) * 500 / 248;
+    }
+
+    if(mv < 0)
+    {
+        mv = 0;
+    }
+    if(mv > 5000)
+    {
+        mv = 5000;
+    }
+
+    return (uint16_t)mv;
+}
+
 /******************************** endfile @ mcu ******************************/

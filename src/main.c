@@ -140,6 +140,8 @@ static tmosTaskID appTaskID;
 static volatile uint8_t clock_force_refresh = 1;
 static volatile uint8_t clock_force_partial_once = 0;
 static volatile uint8_t clock_refresh_blocked = 0;
+/* 下一次定时全刷的时刻（TMOS 时基） */
+static uint32_t clock_full_refresh_due;
 static volatile uint8_t notification_beep_pending = 0;
 static app_screen_t app_screen = APP_SCREEN_BOOT_MENU;
 /* 开机选择页当前高亮项：0=手动设定时间，1=蓝牙时间同步 */
@@ -382,6 +384,8 @@ typedef enum
     UI_PENDING_ENTER_SET_MENU,
     UI_PENDING_LEAVE_SET_MENU,
     UI_PENDING_CANCEL_TIME_SET,
+    UI_PENDING_BATCAL_CONFIRM,   /* 弹出电池校准确认框 / 切换选项 */
+    UI_PENDING_BATCAL_DECIDE,    /* 确认框里按了确定 */
 } ui_pending_t;
 
 #define TIME_SET_REPEAT_FIRST_MS   400  /* 按住多久后开始连发 */
@@ -403,6 +407,9 @@ typedef enum
 #define TIME_SET_DEFAULT_MINUTE    0
 
 static volatile uint8_t ui_pending = UI_PENDING_NONE;
+/* 电池校准确认框：是否正在显示、当前高亮项（0=是，1=否） */
+static uint8_t batcal_confirm_active = 0;
+static uint8_t batcal_confirm_sel = 0;
 /* 下一次允许刷新的最早时刻（节流用） */
 static volatile uint32_t ui_settle_time = 0;
 /* 按键跟踪：键3 长按起点、设时页连发下一次触发时刻 */
@@ -460,34 +467,67 @@ static void time_set_step(uint8_t pending, int8_t delta)
 
 /* ---- 用户设置持久化（DataFlash，位于 BLE SNV 之外的独立页） ---- */
 #define SETTINGS_EEPROM_ADDR   0x0000
-#define SETTINGS_MAGIC         0xA5
+/* 0xA8：电池校准的语义变了（现在是"满电对应的原始计数"）。
+ * 旧版存的值含义不同，必须判为无效，回落到默认值。 */
+#define SETTINGS_MAGIC         0xA8
 
 typedef struct
 {
-    uint8_t magic;
-    uint8_t buzzer_on;
+    uint8_t  magic;
+    uint8_t  buzzer_on;
+    uint8_t  full_refresh_min;  /* 定时全刷间隔：30/60/90/120 分钟 */
+    uint16_t bat_cal_adc;       /* 满电(4.2V)对应的原始 ADC 计数；0=未校准 */
 } user_settings_t;
+
+/* 设置页「全刷间隔」可选项 */
+static const uint8_t full_refresh_options[] = {30, 60, 90, 120};
+#define FULL_REFRESH_OPTION_COUNT  (sizeof(full_refresh_options) / sizeof(full_refresh_options[0]))
+static uint8_t full_refresh_min = 30;
+/* 电池校准：满电对应的原始 ADC 计数，0 表示未校准 */
+static uint16_t bat_cal_adc = 0;
 
 /* 读设置：首次上电 / 数据无效时使用默认值（蜂鸣器开启） */
 static void settings_load(void)
 {
     __attribute__((aligned(4))) user_settings_t cfg;
+    uint8_t i;
 
     cfg.magic = 0;
     cfg.buzzer_on = 1;
+    cfg.full_refresh_min = 30;
+    cfg.bat_cal_adc = 0;
+
+    buzzer_setting_on = 1;
+    full_refresh_min = 30;
+    bat_cal_adc = 0;
 
     if(EEPROM_READ(SETTINGS_EEPROM_ADDR, &cfg, sizeof(cfg)) == 0 &&
        cfg.magic == SETTINGS_MAGIC)
     {
         buzzer_setting_on = cfg.buzzer_on ? 1 : 0;
-    }
-    else
-    {
-        buzzer_setting_on = 1;
+
+        for(i = 0; i < FULL_REFRESH_OPTION_COUNT; i++)
+        {
+            if(cfg.full_refresh_min == full_refresh_options[i])
+            {
+                full_refresh_min = cfg.full_refresh_min;
+                break;
+            }
+        }
+
+        /* 校准值超出 ADC 合理范围就当作未校准 */
+        if(cfg.bat_cal_adc >= 1000 && cfg.bat_cal_adc < 4096)
+        {
+            bat_cal_adc = cfg.bat_cal_adc;
+        }
     }
 
+    HAL_SetBatteryCalibration(bat_cal_adc);
     BUZZER_SetEnabled(buzzer_setting_on);
-    PRINT("settings: buzzer=%u\n", (unsigned int)buzzer_setting_on);
+    EPD_SetMenu_SetRefreshMinutes(full_refresh_min);
+    PRINT("settings: buzzer=%u full=%u cal=%u\n",
+          (unsigned int)buzzer_setting_on, (unsigned int)full_refresh_min,
+          (unsigned int)bat_cal_adc);
 }
 
 static void settings_save(void)
@@ -496,12 +536,21 @@ static void settings_save(void)
 
     cfg.magic = SETTINGS_MAGIC;
     cfg.buzzer_on = buzzer_setting_on ? 1 : 0;
+    cfg.full_refresh_min = full_refresh_min;
+    cfg.bat_cal_adc = bat_cal_adc;
 
     EEPROM_ERASE(SETTINGS_EEPROM_ADDR, EEPROM_MIN_ER_SIZE);
     if(EEPROM_WRITE(SETTINGS_EEPROM_ADDR, &cfg, sizeof(cfg)) != 0)
     {
         PRINT("settings save fail\n");
     }
+}
+
+/* 按当前「全刷间隔」设置重排下一次定时全刷的时刻 */
+static void clock_full_refresh_reschedule(void)
+{
+    clock_full_refresh_due = get_current_time() +
+                             MS1_TO_SYSTEM_TIME((uint32_t)full_refresh_min * 60u * 1000u);
 }
 
 /* force_redraw=1 时整页重绘（覆盖层盖住菜单后恢复），否则只做增量的高亮切换 */
@@ -622,6 +671,36 @@ static void set_menu_activate(void)
         BUZZER_SetEnabled(buzzer_setting_on);
         settings_save();
         ui_pending = UI_PENDING_SET_MENU;
+        break;
+
+    case EPD_SET_REFRESH:
+    {
+        /* 在 30/60/90/120 分钟之间循环切换，改完立刻按新间隔重排 */
+        uint8_t i;
+        uint8_t idx = 0;
+
+        for(i = 0; i < FULL_REFRESH_OPTION_COUNT; i++)
+        {
+            if(full_refresh_min == full_refresh_options[i])
+            {
+                idx = (uint8_t)((i + 1) % FULL_REFRESH_OPTION_COUNT);
+                break;
+            }
+        }
+
+        full_refresh_min = full_refresh_options[idx];
+        EPD_SetMenu_SetRefreshMinutes(full_refresh_min);
+        clock_full_refresh_reschedule();
+        settings_save();
+        ui_pending = UI_PENDING_SET_MENU;
+        break;
+    }
+
+    case EPD_SET_BATCAL:
+        /* 先弹确认框，按「是」之后才真正校准 */
+        batcal_confirm_active = 1;
+        batcal_confirm_sel = 0;
+        ui_pending = UI_PENDING_BATCAL_CONFIRM;
         break;
 
     default:
@@ -824,12 +903,50 @@ static void time_set_cancel(void)
     boot_menu_show(1);
 }
 
+/* 电池校准确认框的收尾：do_calibrate=1 才真正校准，否则原样返回设置页 */
+static void batcal_finish(uint8_t do_calibrate)
+{
+    batcal_confirm_active = 0;
+
+    if(do_calibrate)
+    {
+        uint16_t raw = HAL_GetBatteryRaw();
+
+        if(raw >= 1000 && raw < 4096)
+        {
+            bat_cal_adc = raw;
+            HAL_SetBatteryCalibration(bat_cal_adc);
+            settings_save();
+            clock_force_refresh = 1;
+        }
+    }
+
+    /* 回到设置页，高亮仍停在「电池校准」 */
+    EPD_SetMenu_Invalidate();
+    EPD_SetOverlayLock(1);
+    app_screen = APP_SCREEN_SET_MENU;
+    EPD_Show_SetMenu(set_menu_sel, buzzer_setting_on, 1);
+}
+
 /* 统一处理待刷新项；只在按键全部松开且本轮无待处理刷新时调用，
  * 避免刷屏期间漏采按键。 */
 static void ui_apply_pending(void)
 {
     if(ui_pending == UI_PENDING_NONE)
     {
+        return;
+    }
+
+    if(ui_pending == UI_PENDING_BATCAL_CONFIRM)
+    {
+        ui_pending = UI_PENDING_NONE;
+        EPD_Show_ConfirmBatCal(batcal_confirm_sel);
+        return;
+    }
+    if(ui_pending == UI_PENDING_BATCAL_DECIDE)
+    {
+        ui_pending = UI_PENDING_NONE;
+        batcal_finish((uint8_t)(batcal_confirm_sel == 0));
         return;
     }
 
@@ -1457,6 +1574,14 @@ static tmosEvents Main_ProcessEvent(tmosTaskID task_id, tmosEvents events)
             return events ^ CLOCK_TICK_EVT;
         }
 
+        /* 定时全刷：每 30 分钟一次，清除局刷累积的残影 */
+        if((int32_t)(get_current_time() - clock_full_refresh_due) >= 0)
+        {
+            clock_full_refresh_reschedule();
+            EPD_RequestFullRefreshOnce();
+            clock_force_refresh = 1;
+        }
+
         /* 蓝牙图标状态变化（连接/断开）后尽快重绘：借局刷让屏幕与 EPD_Image_prev
          * 基准同步，避免图标残留在下一分钟刷新前都不消失。 */
         if (EPD_IsBluetoothIconDirty())
@@ -1840,6 +1965,25 @@ void button_changed(uint8_t keys, uint8_t pressed)
     }
 #endif
 
+    /* 电池校准确认框：键1/键2 在「是/否」之间切换，键3 确定 */
+    if(batcal_confirm_active)
+    {
+        if(pressed & (HAL_KEY_SW_1 | HAL_KEY_SW_2))
+        {
+            BUZZER_KeyBeep();
+            batcal_confirm_sel = (pressed & HAL_KEY_SW_1) ? 0 : 1;
+            ui_pending = UI_PENDING_BATCAL_CONFIRM;
+        }
+        else if(pressed & HAL_KEY_SW_3)
+        {
+            BUZZER_KeyBeep();
+            ui_pending = UI_PENDING_BATCAL_DECIDE;
+        }
+
+        tmos_set_event(appTaskID, UI_APPLY_EVT);
+        return;
+    }
+
     /* 开机选择页：键1/键2 切换高亮项，键3 进入当前高亮项。
      * 动作只改状态，刷屏和按键提示音都交给 UI_APPLY_EVT 在松开后执行
      * （EPD 刷新函数开头会 BUZZER_Stop，先响会被截断，听感忽长忽短）。 */
@@ -2111,6 +2255,7 @@ int main(void)
         /* 时钟轮询改为一次性任务自我重排期（见 clock_tick_reschedule），
          * 以便在分钟翻转前切换成细粒度轮询、压掉显示滞后。 */
         tmos_start_task(appTaskID, CLOCK_TICK_EVT, MS1_TO_SYSTEM_TIME(CLOCK_TICK_NORMAL_MS));
+        clock_full_refresh_reschedule();
     }
 
     HalKeyConfig(button_changed);

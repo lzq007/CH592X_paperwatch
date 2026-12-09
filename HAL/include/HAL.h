@@ -68,6 +68,24 @@ extern void CH59x_BLEInit(void);
 extern uint16_t HAL_GetInterTempValue(void);
 
 /**
+ * @brief   读取电池电压（毫伏）
+ *
+ * @return  电压值 mV；读数异常时返回 0
+ */
+extern uint16_t HAL_GetBatteryMillivolts(void);
+
+/**
+ * @brief   读取电池通道的原始 ADC 计数
+ */
+extern uint16_t HAL_GetBatteryRaw(void);
+
+/**
+ * @brief   设置满电（4.2V）对应的原始计数，用于电池校准；0 表示取消校准
+ */
+extern void HAL_SetBatteryCalibration(uint16_t adc_full);
+
+
+/**
  * @brief   锟节诧拷32k校准
  */
 extern void Lib_Calibration_LSI(void);

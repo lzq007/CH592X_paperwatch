@@ -38,6 +38,8 @@ typedef enum
 {
     EPD_SET_TIME = 0,
     EPD_SET_BUZZER,
+    EPD_SET_REFRESH,   /* 全刷间隔 */
+    EPD_SET_BATCAL,    /* 电池校准：把当前电压当作满电 */
     EPD_SET_RETURN,
     EPD_SET_COUNT,
 } epd_set_item_t;
@@ -65,6 +67,10 @@ void EPD_Show_TimeSet(const MCU_RTC_Time *time, uint8_t field, uint8_t editing);
 void EPD_Show_TimeSetFail(void);
 void EPD_TimeSet_Invalidate(void);
 void EPD_Show_SetMenu(uint8_t selection, uint8_t buzzer_on, uint8_t force_redraw);
+/* 设置页「全刷间隔」项显示的分钟数，由 main 在设置变化时同步过来 */
+void EPD_SetMenu_SetRefreshMinutes(uint8_t minutes);
+/* 电池校准确认框：yes_selected=1 时默认高亮「是」 */
+void EPD_Show_ConfirmBatCal(uint8_t yes_selected);
 void EPD_SetMenu_Invalidate(void);
 void EPD_SetOverlayLock(uint8_t locked);
 uint8_t EPD_IsOverlayLocked(void);
